@@ -3,7 +3,7 @@
 
 //go:build !sure_generate
 
-// Generated from: gen_test.go:24 -> example3.TestGenerate
+// Generated from: gen_test.go:26 -> example3.TestGenerate
 // ========== SURE:DO-NOT-EDIT-SECTION:END ==========
 
 package example3

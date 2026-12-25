@@ -5,159 +5,119 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 	"github.com/yylego/rese"
-	"github.com/yylego/runpath"
 	"github.com/yylego/sure"
-	"github.com/yylego/syntaxgo/syntaxgo_ast"
+	"github.com/yylego/sure/internal/utils"
 )
 
-// A is a test struct with multiple methods
-// Used to test stub generation capabilities
+// A gives the signature checks a type name to look up
+// Its methods live in the scanned source beneath instead of here, since the codegen reads signatures out of files on disk
 //
-// A 是带有多个方法的测试结构体
-// 用于测试存根生成功能
+// A 给"方法签名"用例一个可查的类型名
+// 它的方法在下面那份被扫描的源码里、而不在这儿，因为生成器是从磁盘上的文件里读签名的
 type A struct{}
 
-func (a *A) Get() *A {
-	return a
-}
-
-func (a *A) Set(string) error {
-	return errors.New("not implement")
-}
-
-func (a *A) Add(x int, y int) int {
-	return x + y
-}
-
-func (a *A) Sub(x int, y int) (int, error) {
-	return x - y, nil
-}
-
-// Param is a test input type
-// Used to test variadic input handling
+// TestGenerateStubCode checks each exported method becomes a package-scope function, with source-package types gaining the package prefix
+// Methods the target package cannot invoke, and signatures it cannot write, get left out
 //
-// Param 是测试参数类型
-// 用于测试可变参数处理
+// TestGenerateStubCode 检查每个导出方法都变成包级函数，源包自己的类型带上包前缀
+// 目标包调用不到的方法、写不出的签名都会跳过
+func TestGenerateStubCode(t *testing.T) {
+	sourceRoot := t.TempDir()
+	src := `package cls_stub_gen
+
+type A struct{}
+
 type Param struct{}
 
-// Who is a test method with variadic value parameters
-//
-// Who 是带有可变值参数的测试方法
-func (a *A) Who(param ...Param) {}
+type box struct{}
 
-// How is a test method taking variadic `*Param` inputs
-//
-// How 是带有可变指针参数的测试方法
-func (a *A) How(param ...*Param) {}
+func (a *A) Get() *A { return a }
 
-// hidden is an unexported method: the stub codegen must skip it, since a
-// package-scope wrapping in a distinct package cannot invoke an unexported method.
-//
-// hidden 是未导出方法：桩生成器必须跳过它——另一个包里的包级包装无法调用未导出方法。
-func (a *A) hidden(x int) error {
-	if x < 0 {
-		return errors.New("negative")
-	}
-	return nil
-}
+func (a *A) Set(string) error { return nil }
 
-// List takes and returns a slice of the in-package Param type, exercising
-// composite-type qualification in the stub codegen.
-//
-// List 接收并返回本地 Param 类型的切片，用于检验桩生成器的复合类型限定。
+func (a *A) Sub(x, y int) (int, error) { return x - y, nil }
+
+func (a *A) How(params ...*Param) {}
+
 func (a *A) List(items []Param) ([]Param, error) { return items, nil }
 
-// TestGenerateMethodsStub tests the GenerateStubMethods function
-// Checks that methods can be wrapped as package-scope functions
-// Uses test struct A to validate stub generation
-//
-// TestGenerateMethodsStub 测试 GenerateStubMethods 函数
-// 验证方法可以被包装为包级函数
-// 使用测试结构体 A 验证存根生成
-func TestGenerateMethodsStub(t *testing.T) {
-	res := GenerateStubMethods(
-		&StubGenConfig{
-			SourceRootPath:    runpath.PARENT.Path(),
-			TargetPackageName: "p_p_p",
-			ImportOptions:     syntaxgo_ast.NewPackageImportOptions(),
-			OutputPath:        "",
-			AllowFileCreation: false,
-		},
-		NewStubParam(A{}, "singletonInstance"),
-	)
-	t.Log(res)
-}
+func (a *A) hidden(x int) error { return nil }
 
-// TestGenerateStubCompositeTypeQualification guards that a source-package type
-// inside a composite ([]Param) is qualified with the package prefix. The shallow
-// AdjustTypeWithPackage path handled just bare and single-`*` types, so
-// []Param used to be emitted unqualified and would not compile in the target package.
-//
-// TestGenerateStubCompositeTypeQualification 守护复合类型（[]Param）内部的源包类型也加包前缀。
-// 旧的浅层 AdjustTypeWithPackage 只处理裸类型和单层指针，[]Param 曾原样输出、在目标包里编译不过。
-func TestGenerateStubCompositeTypeQualification(t *testing.T) {
-	res := GenerateStubMethods(
-		&StubGenConfig{
-			SourceRootPath:    runpath.PARENT.Path(),
-			TargetPackageName: "p_p_p",
-			ImportOptions:     syntaxgo_ast.NewPackageImportOptions(),
-			OutputPath:        "",
-			AllowFileCreation: false,
-		},
-		NewStubParam(A{}, "singletonInstance"),
-	)
-	require.Contains(t, res, "[]cls_stub_gen.Param", "the composite element type must gain the package prefix")
-	require.NotContains(t, res, "[]Param", "bare composite type must not survive")
-}
+func (a *A) Open() (*box, error) { return nil, nil }
+`
+	require.NoError(t, os.WriteFile(filepath.Join(sourceRoot, "source.go"), []byte(src), 0o644))
 
-// TestGenerateStubSkipsUnexported guards that unexported source methods are not
-// wrapped: a package-scope stub in the target package would invoke an unexported
-// method across packages and stop compiling. Mirrors the exported-alone guard
-// sure_pkg_gen holds.
-//
-// TestGenerateStubSkipsUnexported 守护未导出方法不被包装：目标包里的包级 stub 会跨包调用
-// 未导出方法、编译不过。与 sure_pkg_gen 里已有的仅导出守卫保持一致。
-func TestGenerateStubSkipsUnexported(t *testing.T) {
-	require.NoError(t, (&A{}).hidden(1)) // 引用未导出方法，避免被 unused 静态检查误报
+	code := generateStubCode(NewStubParam(A{}, "cls_stub_gen.ONE"), utils.CollectReceiverMethods(sourceRoot, "A", ""), "cls_stub_gen")
+	t.Log("\n" + code)
 
-	res := GenerateStubMethods(
-		&StubGenConfig{
-			SourceRootPath:    runpath.PARENT.Path(),
-			TargetPackageName: "p_p_p",
-			ImportOptions:     syntaxgo_ast.NewPackageImportOptions(),
-			OutputPath:        "",
-			AllowFileCreation: false,
-		},
-		NewStubParam(A{}, "singletonInstance"),
-	)
-	require.NotContains(t, res, "hidden", "unexported method must not be wrapped into a package-scope stub")
-	require.Contains(t, res, "func Add(", "exported methods must get wrapped just the same")
+	require.Contains(t, code, "func Get()(*cls_stub_gen.A)")
+	require.Contains(t, code, "func Set(arg string)(error)")
+	require.Contains(t, code, "func Sub(x int, y int)")
+	require.Contains(t, code, "func How(params ...*cls_stub_gen.Param)")
+	require.Contains(t, code, "cls_stub_gen.ONE.How(params...)")
+	require.Contains(t, code, "func List(items []cls_stub_gen.Param)([]cls_stub_gen.Param,error)")
+	require.NotContains(t, code, "hidden")
+	require.NotContains(t, code, "Open")
 }
 
 // BlankBox gives the blank-input check a type name to look up
 // BlankBox 给"空白参数"用例一个可查的类型名
 type BlankBox struct{}
 
-// TestGenerateStubBlankParams guards that a blank "_" input gets a name in the stub, since the stub passes each input on and `X.F(_)` cannot compile
-// TestGenerateStubBlankParams 守护叫 "_" 的参数在存根里有名字，因为存根要把每个参数传下去，而 `X.F(_)` 编译不过
-func TestGenerateStubBlankParams(t *testing.T) {
+// TestGenerateStubParamNames guards the input names in a stub
+// A blank "_" gets a name, since the stub passes each input on and `X.F(_)` cannot compile
+// One named the same as the package gets a new name, since the stub reaches the instance through that package
+//
+// TestGenerateStubParamNames 守护存根里的参数名
+// 叫 "_" 的参数会有名字，因为存根要把每个参数传下去，而 `X.F(_)` 编译不过
+// 与包同名的参数会另起名字，因为存根要通过这个包找到实例
+func TestGenerateStubParamNames(t *testing.T) {
 	sourceRoot := t.TempDir()
 	src := `package cls_stub_gen
 
 type BlankBox struct{}
 
 func (b *BlankBox) Take(_ int, s string) error { return nil }
+
+func (b *BlankBox) Load(cls_stub_gen string) error { return nil }
 `
 	require.NoError(t, os.WriteFile(filepath.Join(sourceRoot, "tempsource.go"), []byte(src), 0644))
 
-	code := GenerateStubMethods(NewStubGenConfig(sourceRoot, "tempstub", ""), NewStubParam(BlankBox{}, "tempsource.BOX"))
+	code := generateStubCode(NewStubParam(BlankBox{}, "cls_stub_gen.BOX"), utils.CollectReceiverMethods(sourceRoot, "BlankBox", ""), "cls_stub_gen")
 	t.Log("\n" + code)
 
-	require.Contains(t, code, "func Take(arg0 int, s string)")
-	require.Contains(t, code, "tempsource.BOX.Take(arg0, s)")
+	require.Contains(t, code, "func Take(arg int, s string)")
+	require.Contains(t, code, "cls_stub_gen.BOX.Take(arg, s)")
+	require.Contains(t, code, "func Load(cls_stub_gen0 string)")
+	require.Contains(t, code, "cls_stub_gen.BOX.Load(cls_stub_gen0)")
+}
+
+// TestGenerateStubsWithSameNameImport checks the package gains an alias when the source imports one with the same name, and the namespace follows it
+// TestGenerateStubsWithSameNameImport 检查源文件引用了同名的包时，源包会带别名，命名空间也跟着换
+func TestGenerateStubsWithSameNameImport(t *testing.T) {
+	sourceRoot := t.TempDir()
+	src := `package cls_stub_gen
+
+import cls_stub_gen "encoding/json"
+
+type BlankBox struct{}
+
+func (b *BlankBox) Scan(dec *cls_stub_gen.Decoder) (*BlankBox, error) { return b, nil }
+`
+	require.NoError(t, os.WriteFile(filepath.Join(sourceRoot, "tempsource.go"), []byte(src), 0o644))
+
+	outputPath := filepath.Join(t.TempDir(), "gen.go")
+	cfg := NewStubGenConfig(sourceRoot, "tempstub", outputPath).WithAllowFileCreation(true)
+	GenerateStubs(cfg, NewStubParam(BlankBox{}, "cls_stub_gen.BOX"))
+
+	code := string(rese.V1(os.ReadFile(outputPath)))
+	t.Log("\n" + code)
+
+	require.Contains(t, code, "\tcls_stub_gen0 \"github.com/yylego/sure/cls_stub_gen\"\n")
+	require.Contains(t, code, "func Scan(dec *cls_stub_gen.Decoder) (*cls_stub_gen0.BlankBox, error) {")
+	require.Contains(t, code, "return cls_stub_gen0.BOX.Scan(dec)")
 }
 
 // Gizmo hands the codegen a type name to look up
@@ -221,7 +181,7 @@ func TestGenerateStubsCarriesSourceImports(t *testing.T) {
 
 	outputPath := filepath.Join(t.TempDir(), "gen.go")
 	cfg := NewStubGenConfig(sourceRoot, "tempstub", outputPath).WithAllowFileCreation(true)
-	GenerateStubs(cfg, NewStubParam(Gizmo{}, "tempsource.GIZMO"))
+	GenerateStubs(cfg, NewStubParam(Gizmo{}, "cls_stub_gen.GIZMO"))
 
 	generatedCode := string(rese.V1(os.ReadFile(outputPath)))
 	t.Log("\n" + generatedCode)
@@ -260,20 +220,18 @@ func generateGizmoStubs(t *testing.T, settleConfig func(cfg *StubGenConfig)) str
 		AllowFileCreation: true,
 	}
 	settleConfig(cfg)
-	GenerateStubs(cfg, NewStubParam(Gizmo{}, "tempsource.GIZMO"))
+	GenerateStubs(cfg, NewStubParam(Gizmo{}, "cls_stub_gen.GIZMO"))
 
 	return string(rese.V1(os.ReadFile(outputPath)))
 }
 
 // TestGenerateStubsGivesABareConfigTheBuildConstraint checks a config built as a plain struct value gets the escape hatch just the same
 //
-// The struct value was the one documented shape before NewStubGenConfig arrived, so most existing callers write it
-// Leaving those runs without the constraint would keep the deadlock in place on just the code that predates the fix
+// # Both shapes are open to callers, the struct value and NewStubGenConfig, so both have to give the same default
 //
 // TestGenerateStubsGivesABareConfigTheBuildConstraint 检查直接写结构体字面量的配置照样拿得到那道退路。
 //
-// 在 NewStubGenConfig 出现之前，结构体字面量是文档里唯一的写法，所以现存调用方大多是那么写的
-// 让这些运行拿不到约束，等于把僵局原封不动留给"恰恰早于修复"的那批代码
+// 结构体字面量和 NewStubGenConfig 两种写法调用方都能用，所以默认值必须一样
 func TestGenerateStubsGivesABareConfigTheBuildConstraint(t *testing.T) {
 	generatedCode := generateGizmoStubs(t, func(cfg *StubGenConfig) {})
 	t.Log("\n" + generatedCode)

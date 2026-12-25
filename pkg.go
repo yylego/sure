@@ -25,8 +25,7 @@ func GetPkgPath() string {
 // 从反射的类型名（形如 "sure.ErrorHandlingMode"）取包名段；
 // 即便是 /vN 版本化模块（路径末段是 "v2" 而非真实包名）也依然正确
 func GetPkgName() string {
-	// 勿"简化"成 syntaxgo_reflect.GetPkgNameV2：它内部是 path.Base(pkgPath)，
-	// 对 /vN 版本化模块会返回末段 "v2" 而非真实包名。这里从类型名取包名段才是 /vN 安全的写法。
+	// 不用 syntaxgo_reflect.GetPkgNameV2，因为生成的代码在运行时引用这个根包，不为取一个包名多引入一个包
 	typeName := reflect.TypeFor[ErrorHandlingMode]().String()
 	if packageName, _, ok := strings.Cut(typeName, "."); ok {
 		return packageName

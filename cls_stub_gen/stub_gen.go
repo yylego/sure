@@ -10,7 +10,6 @@
 package cls_stub_gen
 
 import (
-	"go/token"
 	"os"
 	"slices"
 	"strings"
@@ -19,10 +18,10 @@ import (
 	"github.com/yylego/done"
 	"github.com/yylego/formatgo"
 	"github.com/yylego/must"
+	"github.com/yylego/printgo"
 	"github.com/yylego/sure"
 	"github.com/yylego/sure/internal/utils"
 	"github.com/yylego/syntaxgo/syntaxgo_ast"
-	"github.com/yylego/syntaxgo/syntaxgo_astnode"
 	"github.com/yylego/syntaxgo/syntaxgo_astnorm"
 	"github.com/yylego/syntaxgo/syntaxgo_reflect"
 	"github.com/yylego/zaplog"
@@ -38,7 +37,7 @@ import (
 // 用于定义如何包装单例方法
 type StubParam struct {
 	object             any    // Object type to wrap // 要包装的对象类型
-	operationNamespace string // Namespace prefix for operations // 操作的命名空间前缀
+	operationNamespace string // Namespace prefix on operations // 操作的命名空间前缀
 }
 
 // NewStubParam creates new stub generation config
@@ -68,7 +67,7 @@ type StubGenConfig struct {
 	ImportOptions     *syntaxgo_ast.PackageImportOptions // Import configuration // 导入配置
 	OutputPath        string                             // Output file path // 输出文件路径
 	AllowFileCreation bool                               // Allow creating new file if not exists // 当文件不存在时允许创建新文件
-	GoBuildDirective  string                             // go:build directive for the generated file, blank falls back to sure.DirectiveSkipGenerate // 生成文件的 go:build 指令，留空则回退到 sure.DirectiveSkipGenerate
+	GoBuildDirective  string                             // go:build directive on the generated file, blank falls back to sure.DirectiveSkipGenerate // 生成文件的 go:build 指令，留空则回退到 sure.DirectiveSkipGenerate
 
 	// States if the config settled the build constraint question, which a blank GoBuildDirective cannot show on its own
 	// Set via WithGoBuildDirective and WithNoBuildDirective, so a bare struct value leaves it false and picks up the default
@@ -87,7 +86,7 @@ type StubGenConfig struct {
 // See sure.DirectiveSkipGenerate
 //
 // NewStubGenConfig 创建已设好构建约束的 StubGenConfig
-// 直接写结构体字面量的配置会经由兜底拿到同一条约束，这种写法只是把它当场写明、而非多给了什么
+// 直接写结构体字面量的配置会经由兜底拿到同一条约束，这种写法只是把它当场写明、而非多给一条约束
 //
 // 这里的约束很要紧：生成的存根与生成它的测试同住一个包，破损产物会把那个测试一并搞挂
 // 参见 sure.DirectiveSkipGenerate
@@ -153,32 +152,33 @@ func GenerateStubs(config *StubGenConfig, stubParams ...*StubParam) {
 	must.Nice(config.OutputPath)
 	utils.MustRoot(config.SourceRootPath)
 
-	// One scan up front gathers the imports of each source file: signatures get
-	// transcribed as text, so the types inside need a stated origin. This repeats
-	// the scan inside GenerateStubMethods, and buys leaving that exported signature
-	// untouched, since downstream code calls it and a changed signature breaks such
-	// code. Codegen runs at development time, so one extra pass across the source
-	// tree costs nothing worth counting
-	// 先扫一遍把各源文件的导入收齐：方法签名是当文本抄走的，抄来的类型得留着出处。
-	// 这一趟与 GenerateStubMethods 内部那趟重复，换来的是不动它的导出签名——
-	// 下游直接调用它，改签名会把下游搞挂。生成器只在开发期跑，多读一遍目录不值一提
-	sourceMethodsTuples := make(utils.SourceMethodsTuples, 0)
+	// Signatures get transcribed as text, so the types inside need a stated origin: collect the imports of each source file along with the methods
+	// 方法签名是当文本抄走的，抄来的类型得留着出处：取方法的同时把各源文件的导入收齐
+	var allTuples utils.SourceMethodsTuples
+	var tuplesList []utils.SourceMethodsTuples
 	for _, param := range stubParams {
-		typeName := syntaxgo_reflect.GetTypeV3(param.object).Name()
+		typeName := utils.MustPlainTypeName(syntaxgo_reflect.GetTypeV3(param.object))
 		tuples := utils.CollectReceiverMethods(config.SourceRootPath, typeName, config.OutputPath)
-		if len(tuples) == 0 {
-			// A stub set with no functions in it is almost sure a mistake, so speak
-			// up instead of writing a file that holds nothing besides its heading
-			// 一个函数都没有的存根集几乎肯定是哪里搞错了，出声说明，而不是默默写出个只剩文件头的文件
-			zaplog.LOG.Warn("No methods with this recv type in the source root",
-				zap.String("type", typeName),
-				zap.String("root", config.SourceRootPath))
-		}
-		sourceMethodsTuples = append(sourceMethodsTuples, tuples...)
+		allTuples = append(allTuples, tuples...)
+		tuplesList = append(tuplesList, tuples)
 	}
-	sourceImports := sourceMethodsTuples.MergeSourceImports()
+	sourceImports := allTuples.MergeSourceImports()
 
-	ptx := utils.NewPTX()
+	var stubCodes []string
+	var packageImports utils.SourceImports
+	for idx, param := range stubParams {
+		// The stubs share one file, so the name of the source package must not clash with the imports of each source file
+		// 各存根写在同一个文件里，所以源包的引用名要避开全部源文件里的导入名
+		packageName := syntaxgo_reflect.GetPkgNameV3(param.object)
+		packageReference := sourceImports.PickPackageReference(packageName, "")
+		packageImport := utils.NewPackageImport(syntaxgo_reflect.GetPkgPathV3(param.object), packageName, packageReference)
+		if !slices.Contains(packageImports, packageImport) {
+			packageImports = append(packageImports, packageImport)
+		}
+		stubCodes = append(stubCodes, generateStubCode(param, tuplesList[idx], packageReference))
+	}
+
+	ptx := printgo.NewPTX()
 	ptx.Println("// Code generated using sure/cls_stub_gen. DO NOT EDIT.")
 	ptx.Println("// This file was auto generated via github.com/yylego/sure")
 	// The generated file and the test that makes it share one package, and that
@@ -203,29 +203,25 @@ func GenerateStubs(config *StubGenConfig, stubParams ...*StubParam) {
 	if importBlock := sourceImports.FormatImportBlock(); importBlock != "" {
 		ptx.Println(importBlock)
 	}
-
-	for _, param := range stubParams {
-		ptx.Println(GenerateStubMethods(config, param))
+	if importBlock := packageImports.FormatImportBlock(); importBlock != "" {
+		ptx.Println(importBlock)
 	}
+	ptx.Println(strings.Join(stubCodes, "\n"))
 
-	// Read what callers registered into a fresh set instead of writing into it, since the loop beneath adds one path from each stub param
-	// A config handed to a second run with fresh params would otherwise keep the first run's packages, which widens the set MustKnownImports treats as stated in silence — the guard against a guessed import goes slack
-	// GetPkgPaths flattens registered types and objects into paths beforehand
-	// 把调用方的登记读进一份新的集合，而不是往它里面写，因为下面那个循环每个存根参数加一条路径
-	// 同一份配置换一批参数跑第二趟，第一趟那些包还留在里面，等于把 MustKnownImports 认定的"已写明"名单悄悄放宽——那道拦截"猜出来的导入"的守卫就松了
-	// GetPkgPaths 已把登记的类型与对象摊平成路径
 	importOptions := syntaxgo_ast.NewPackageImportOptions()
 	if config.ImportOptions != nil {
-		importOptions.AddPkgPaths(config.ImportOptions.GetPkgPaths())
-	}
-
-	for _, param := range stubParams {
-		importOptions.AddPkgPath(syntaxgo_reflect.GetPkgPathV3(param.object))
+		for _, pkgPath := range config.ImportOptions.GetPkgPaths() {
+			// The source package has its import above, which can state an alias
+			// 源包的导入已经写在上面，而且可能带着别名
+			if !slices.Contains(packageImports.Paths(), pkgPath) {
+				importOptions.AddPkgPath(pkgPath)
+			}
+		}
 	}
 
 	// Inject import statements into code
 	// 将导入语句注入到代码中
-	source := importOptions.InjectImports(ptx.Bytes())
+	source := done.VAE(importOptions.InjectImports(ptx.Bytes())).Nice()
 
 	zaplog.LOG.Debug("Import statements injected into source code", zap.Int("bytes", len(source)))
 
@@ -241,8 +237,8 @@ func GenerateStubs(config *StubGenConfig, stubParams ...*StubParam) {
 
 	// An import in the output with no source file and no registration behind it
 	// has to be guesswork, so stop at this point and write nothing
-	// 成品里若冒出既非源文件、也非调用方登记的导入，那只能是猜出来的，就此打住不写盘
-	utils.MustKnownImports(newSource, slices.Concat(sourceImports.Paths(), importOptions.GetPkgPaths()))
+	// 成品里若冒出既非源文件、也非调用方登记的导入声明，那只能是猜出来的，就此打住不写盘
+	utils.MustKnownImports(newSource, slices.Concat(sourceImports.Paths(), packageImports.Paths(), importOptions.GetPkgPaths()))
 
 	// Write formatted code to output path
 	// 将格式化的代码写入输出路径
@@ -261,69 +257,48 @@ func GenerateStubs(config *StubGenConfig, stubParams ...*StubParam) {
 	zaplog.LOG.Info("Stub functions generation complete", zap.String("output", config.OutputPath))
 }
 
-// GenerateStubMethods generates stub methods to wrap a single object
-// Extracts methods from source code and creates wrapping functions
-// Returns generated code as a string
+// generateStubCode generates the package scope functions that wrap the methods of one object
+// Skips, with a warning, each method whose signature mentions an unexported type, since the target package cannot write that signature
+// packageReference is the name the generated file uses to reach the source package. A namespace such as "demo.NODE" that starts with the package name follows it
+// Returns the code ahead of gofmt
 //
-// GenerateStubMethods 生成存根方法包装单个对象
-// 从源代码提取方法并创建包装函数
-// 返回生成的代码作为字符串
-func GenerateStubMethods(cfg *StubGenConfig, stubParam *StubParam) string {
-	objectType := syntaxgo_reflect.GetTypeV3(stubParam.object)
-	zaplog.LOG.Debug("Analyzing object type to generate stubs",
-		zap.String("name", must.Nice(objectType.Name())),
-		zap.String("type", must.Nice(objectType.String())),
-		zap.String("package", must.Nice(objectType.PkgPath())))
-
-	utils.MustRoot(cfg.SourceRootPath)
-
-	sourceMethodsTuples := utils.CollectReceiverMethods(cfg.SourceRootPath, objectType.Name(), cfg.OutputPath)
-
-	// 源包的包名前缀：把方法里的源包类型（含 []T / map / func 等复合类型）限定到目标包。
-	// 从反射类型名（形如 "demo.Foo"）取包名段，而非 GetPkgNameV3——后者内部是 path.Base，
-	// 对 /vN 版本化模块会得到 "v2"，与 import 绑定的真实包名（demo）不符、生成 v2.Item 编译不过。
-	// 已实测 reflect.Type.String() 取的是包名而非路径末段；与 pkg.go:GetPkgName 的 /vN 安全做法一致。
-	sourcePackageName := objectType.String()
-	if pkgName, _, ok := strings.Cut(sourcePackageName, "."); ok {
-		sourcePackageName = pkgName
+// generateStubCode 生成包装单个对象各方法的包级函数
+// 签名里提到未导出类型的方法会跳过并告警，因为目标包写不出那样的签名
+// packageReference 是生成的文件引用源包时用的名字，以包名开头的命名空间（如 "demo.NODE"）跟着换成它
+// 返回的是还没经过 gofmt 的代码
+func generateStubCode(stubParam *StubParam, sourceMethodsTuples utils.SourceMethodsTuples, packageReference string) string {
+	operationNamespace := stubParam.operationNamespace
+	if name, found := strings.CutPrefix(operationNamespace, syntaxgo_reflect.GetPkgNameV3(stubParam.object)+"."); found {
+		operationNamespace = packageReference + "." + name
 	}
 
-	ptx := utils.NewPTX()
+	ptx := printgo.NewPTX()
 
 	for _, sourceMethodsTuple := range sourceMethodsTuples {
 		sourceCode := sourceMethodsTuple.SourceCode
-		methodList := sourceMethodsTuple.MethodList
-		for _, methodFunction := range methodList {
-			methodName := syntaxgo_astnode.GetText(sourceCode, methodFunction.Name)
-
-			// 仅包装导出方法：生成的 stub 位于目标包、跨包调用源包的方法，
-			// 未导出方法跨包不可见，生成出来必然编译不过。与 pkg_gen 的同款守卫一致。
-			if !token.IsExported(methodName) {
+		// The list holds exported methods alone, since code in a distinct package cannot invoke the rest
+		// 列表里只有导出方法，未导出的方法跨包调用不到
+		for _, methodFunction := range sourceMethodsTuple.MethodList {
+			methodName := methodFunction.Name.Name
+			if names := utils.CollectUnexportedNames(methodFunction.Type); len(names) > 0 {
+				zaplog.LOG.Warn("Skipping a method whose signature mentions unexported names", zap.String("method", methodName), zap.Strings("names", names))
 				continue
 			}
 
-			var methodParameters = make(syntaxgo_astnorm.NameTypeElements, 0)
-			if methodFunction.Type != nil && methodFunction.Type.Params != nil {
-				methodParameters = syntaxgo_astnorm.GetSimpleArgElements(methodFunction.Type.Params.List, sourceCode)
-				utils.NameBlankParams(methodParameters)
-
-				for _, elem := range methodParameters {
-					// 把方法里的源包类型（含 []Foo / map 等复合类型）限定到目标包。
-					// v0.0.1 的 AdjustTypeWithPackage 内部就是递归的 ResolveQualifiedType，与 cls_gen 用法一致。
-					elem.AdjustTypeWithPackage(sourcePackageName, nil, sourceCode)
-				}
+			// The stub invokes the method through the namespace, so no input can hide that name
+			// 存根要通过命名空间调用方法，所以参数不能遮住这个名字
+			methodParameters := syntaxgo_astnorm.GetSimpleArgElements(methodFunction.Type.Params.List, sourceCode)
+			utils.SettleParamNames(methodParameters, map[string]bool{utils.RootName(operationNamespace): true})
+			for _, elem := range methodParameters {
+				elem.AdjustTypeWithPackage(packageReference, nil, sourceCode)
 			}
+
 			var returnValues = make(syntaxgo_astnorm.NameTypeElements, 0)
-			if methodFunction.Type != nil && methodFunction.Type.Results != nil {
+			if methodFunction.Type.Results != nil {
 				returnValues = syntaxgo_astnorm.GetSimpleResElements(methodFunction.Type.Results.List, sourceCode)
-
 				for _, elem := range returnValues {
-					elem.AdjustTypeWithPackage(sourcePackageName, nil, sourceCode)
+					elem.AdjustTypeWithPackage(packageReference, nil, sourceCode)
 				}
-			}
-
-			for _, elem := range returnValues {
-				zaplog.LOG.Debug("Processing method return value", zap.String("name", elem.Name), zap.String("kind", elem.Kind))
 			}
 
 			ptx.Println(`func ` + methodName + `(` +
@@ -332,7 +307,7 @@ func GenerateStubMethods(cfg *StubGenConfig, stubParam *StubParam) string {
 				strings.Join(returnValues.Kinds(), ",") +
 				`) {`)
 
-			methodInvocationStatement := stubParam.operationNamespace + `.` + methodName + `(` + methodParameters.GenerateFunctionParams().MergeParts() + `)`
+			methodInvocationStatement := operationNamespace + `.` + methodName + `(` + methodParameters.GenerateFunctionParams().MergeParts() + `)`
 			if len(returnValues) > 0 {
 				ptx.Println("return " + methodInvocationStatement)
 			} else {
@@ -342,7 +317,5 @@ func GenerateStubMethods(cfg *StubGenConfig, stubParam *StubParam) string {
 			ptx.Println("}")
 		}
 	}
-	res := ptx.String()
-	zaplog.LOG.Debug("Stub methods generation completed", zap.Int("bytes", len(res)))
-	return res
+	return ptx.String()
 }

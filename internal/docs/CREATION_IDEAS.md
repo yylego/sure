@@ -71,7 +71,7 @@ func (j *Json) MustInt(args ...int) int {
 
 I spent considerable time understanding the meaning of `must` here. Those authors even made the default value not required, showing the understanding of `must` was different from mine.
 
-In contrast, when needing to warn on issues, those developers used the `Require` function. It seems people not proficient in English might struggle with what `must` means, which is unfortunate.
+In contrast, when needing to warn on issues, those developers used the `Require` function. The same word `must` carries distinct meanings in distinct packages.
 
 In this project, `must` means you must accomplish something to get a result, otherwise accept the consequence (i.e., `panic`), while the opposite understanding is that no challenges should prevent giving a result, returning the default value when the result can't be obtained. The opposite focus is on guaranteeing a result.
 
@@ -81,8 +81,8 @@ Example code:
 
 ```go
 func (T *SimpleMust) Strings(key string) (res []string) {
-	res, err1 := T.T.Strings(key)
-	sure.Must(err1)
+	res, err := T.sim.Strings(key)
+	sure.Skip(1).Must(err)
 	return res
 }
 ```

@@ -8,14 +8,14 @@ import "go/ast"
 // Used during code generation to process methods
 //
 // SourceMethodsTuple 将源代码与提取的方法配对
-// 包含源字节、对应的 AST 函数声明，以及该文件写明的导入——
+// 包含源字节、对应的 AST 函数声明，以及该文件写明的导入声明——
 // 抄走的签名要靠它们才能让类型有出处
 // 在代码生成期间用于处理方法
 type SourceMethodsTuple struct {
 	Path          string          // Path of the file the methods came from // 方法所在文件的路径
 	SourceCode    []byte          // Source code bytes // 源代码字节
 	MethodList    []*ast.FuncDecl // Extracted method declarations // 提取的方法声明
-	SourceImports SourceImports   // Imports of the file the methods came from // 方法所在文件的导入
+	SourceImports SourceImports   // Imports of the file the methods came from // 方法所在文件的导入声明
 }
 
 // SourceMethodsTuples represents a collection of source-method pairs

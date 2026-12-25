@@ -36,7 +36,7 @@ func generateTempPackage(t *testing.T, settleConfig func(cfg *SurePackageGenConf
 //
 // TestGeneratePackageStatesNoDirectiveByDefault 检查生成出的包默认不带构建约束。
 //
-// 本生成器写的是独立的兄弟包，而驱动它的测试留在源包里，产物坏了也不妨碍生成器再跑
+// sure_pkg_gen 将产物写入独立的兄弟包，驱动生成器的测试留在源包中，因此即使产物无法编译，生成器仍可运行
 // 不问青红皂白写上约束，只会让那个包在 -tags=sure_generate 下一个 Go 文件都不剩，却换不来任何好处
 func TestGeneratePackageStatesNoDirectiveByDefault(t *testing.T) {
 	generatedCode := generateTempPackage(t, func(cfg *SurePackageGenConfig) {})

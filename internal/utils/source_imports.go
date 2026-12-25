@@ -31,19 +31,26 @@ package utils
 import (
 	"go/ast"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/yylego/done"
 	"github.com/yylego/erero"
+	"github.com/yylego/printgo"
 	"github.com/yylego/syntaxgo/syntaxgo_ast"
 )
+
+// versionSegmentRegexp matches the version segment at the end of a module path, such as "v2"
+// versionSegmentRegexp 匹配模块路径末尾的版本段，比如 "v2"
+var versionSegmentRegexp = regexp.MustCompile(`^v[0-9]+$`)
 
 // SourceImport is one import taken from a scanned file
 // Holds the path, plus the alias when the source states one
 //
-// SourceImport 是从被扫描文件里取到的一条导入
+// SourceImport 是从被扫描文件里取到的一条导入声明
 // 存着路径，以及源文件写了别名时的那个别名
 type SourceImport struct {
 	Alias string // Name stated in the source, blank when absent // 源文件写出的本地名，没写时为空
@@ -51,7 +58,7 @@ type SourceImport struct {
 }
 
 // SourceImports is a set of imports taken from scanned files
-// SourceImports 是从被扫描文件里取到的一组导入
+// SourceImports 是从被扫描文件里取到的一组导入声明
 type SourceImports []SourceImport
 
 // CollectFileImports takes the imports of a parsed file
@@ -62,11 +69,11 @@ type SourceImports []SourceImport
 // import (.) puts names in scope unqualified, so no signature text can point at it,
 // and taking it would drag in a whole namespace.
 //
-// CollectFileImports 取出已解析文件的导入
-// 跳过空白与点导入，这两类不该进入生成代码
+// CollectFileImports 取出已解析文件的导入声明
+// 跳过空白与点导入声明，这两类不该进入生成代码
 //
-// 空白导入（_）的存在是为了触发包的 init，而 goimports 会把它留着，
-// 取走它等于给生成文件平白钉上一个副作用。点导入（.）把名字直接放进作用域，
+// 空白导入声明（_）的存在是为了触发包的 init，而 goimports 会把它留着，
+// 取走它等于给生成文件平白钉上一个副作用。点导入声明（.）把名字直接放进作用域，
 // 签名文本里根本指不到它，取走它等于拖进整个命名空间。
 func CollectFileImports(astFile *ast.File) SourceImports {
 	sourceImports := make(SourceImports, 0, len(astFile.Imports))
@@ -91,7 +98,10 @@ func CollectFileImports(astFile *ast.File) SourceImports {
 		if alias == "_" || alias == "." {
 			continue
 		}
-		sourceImports = append(sourceImports, SourceImport{Alias: alias, Path: path})
+		sourceImports = append(sourceImports, SourceImport{
+			Alias: alias,
+			Path:  path,
+		})
 	}
 	return sourceImports
 }
@@ -99,7 +109,7 @@ func CollectFileImports(astFile *ast.File) SourceImports {
 // CollectPathImports reads a Go file and takes its imports
 // Serves generators that walk files one at a time instead of gathering methods
 //
-// CollectPathImports 读取一个 Go 文件并取出它的导入
+// CollectPathImports 读取一个 Go 文件并取出它的导入声明
 // 服务于那些逐个文件处理、而非按接收者收集方法的生成器
 func CollectPathImports(absPath string) SourceImports {
 	sourceCode := done.VAE(os.ReadFile(absPath)).Done()
@@ -152,15 +162,15 @@ func collectSignatureQualifiers(methodList []*ast.FuncDecl) map[string]bool {
 // 生成器所指的目录同时也是它写入的目录，于是上一轮的产物会出现在自己的扫描结果里。
 // 扫描必须把它排除掉，理由有三条，而第三条正是"要在读文件之前就问这个问题"的原因：
 //
-// 导入：产物的导入块会进入下一份产物，于是某次混进去的路径会被一路传承下去，而且在后续每一道检查眼里都显得理所当然。
+// 导入声明：产物的导入块会进入下一份产物，于是某次混进去的路径会被一路传承下去，而且在后续每一道检查眼里都显得理所当然。
 //
 // 方法：产物里带着"针对被包装类型"的包装方法，读回来就等于给包装再包一层。
 // 按方法名去滤能挡住大半，但"上一轮写过、这一轮不再声明"的那个名字会漏过去。
 //
-// 解析：破损产物根本解析不了，而解析它的那一趟会先崩掉、来不及写出替换版本——这正是构建约束要解开的那个僵局。
+// 解析：破损产物根本无法解析，而解析它的那一趟会先崩掉、来不及写出替换版本——这正是构建约束要解开的那个僵局。
 // 在读之前就跳过这个文件，才算真把退路留住。
 //
-// 点名那一个输出文件，同时让 protoc-gen-go、mockgen 之类的产物照常可扫——那些本来就是拿来包装的。
+// 点名那一个输出文件，同时让 protoc-gen-go、mockgen 等工具的产物照常可扫——那些本来就是拿来包装的。
 func IsOutputFile(scanPath string, outputPath string) bool {
 	if outputPath == "" || scanPath == "" {
 		return false
@@ -208,7 +218,7 @@ func IsOutputFile(scanPath string, outputPath string) bool {
 // sure_pkg_gen writes standalone packages and states no constraint, so there the fix is to give one of the two sources an alias
 //
 // MergeSourceImports 把每个被扫描文件的导入汇成一组
-// 带别名的导入，只在别名确实出现在抄走的签名里时才留下
+// 带别名的导入声明，只在别名确实出现在抄走的签名里时才留下
 // 合并完全相同的项；当同一别名指向两条路径时把流程停住
 //
 // 别名这道筛先做，因为别名就是个普通名字，签名里用没用一眼可知
@@ -218,7 +228,7 @@ func IsOutputFile(scanPath string, outputPath string) bool {
 // 没写别名的导入无从判断，因为路径并不写明自己的包名，于是一律取走、交给 goimports 剪
 // 有两类冲突在这儿看不见：两条没写别名而包名相同的；以及一条别名恰好撞上第二条导入的默认包名
 // 这两类都会在编译点名撞车的符号时显现，而 MustKnownImports 也拦不住它们——牵涉的每条路径都是某个被扫描源文件写明过的
-// 产物带着构建约束时（sure_cls_gen、cls_stub_gen），包照样能编译，重新跑一遍就把文件换掉了
+// 产物带着构建约束时（sure_cls_gen、cls_stub_gen），包照样能编译，重新跑一遍就能把文件换成新版本
 // sure_pkg_gen 生成的是独立新包、不写约束，那边的解法是给两个源文件之一加上别名
 func (mts SourceMethodsTuples) MergeSourceImports() SourceImports {
 	merged := make(SourceImports, 0)
@@ -237,7 +247,10 @@ func (mts SourceMethodsTuples) MergeSourceImports() SourceImports {
 				if takenPath, exists := aliasToPath[sourceImport.Alias]; exists && takenPath != sourceImport.Path {
 					panic(erero.Errorf(
 						"cannot take source imports: alias %q names two paths %q and %q in the scanned sources",
-						sourceImport.Alias, takenPath, sourceImport.Path))
+						sourceImport.Alias,
+						takenPath,
+						sourceImport.Path,
+					))
 				}
 				aliasToPath[sourceImport.Alias] = sourceImport.Path
 			}
@@ -263,17 +276,72 @@ func (sourceImports SourceImports) FormatImportBlock() string {
 	if len(sourceImports) == 0 {
 		return ""
 	}
-	ptx := NewPTX()
+	ptx := printgo.NewPTX()
+	if len(sourceImports) == 1 {
+		ptx.Println("import " + sourceImports[0].formatSpec())
+		return ptx.String()
+	}
 	ptx.Println("import (")
 	for _, sourceImport := range sourceImports {
-		if sourceImport.Alias != "" {
-			ptx.Println(sourceImport.Alias + " " + strconv.Quote(sourceImport.Path))
-		} else {
-			ptx.Println(strconv.Quote(sourceImport.Path))
-		}
+		ptx.Println(sourceImport.formatSpec())
 	}
 	ptx.Println(")")
 	return ptx.String()
+}
+
+// formatSpec writes the import as one line of an import declaration, alias included
+// formatSpec 把这条导入写成导入声明里的一行，带上别名
+func (sourceImport SourceImport) formatSpec() string {
+	if sourceImport.Alias != "" {
+		return sourceImport.Alias + " " + strconv.Quote(sourceImport.Path)
+	}
+	return strconv.Quote(sourceImport.Path)
+}
+
+// importName returns the name code in the file uses to reach the import: the alias when stated, else the one its path suggests
+// A path does not state its package name, so this follows the common habits: it drops an ending "v2" segment, the version in "gopkg.in/yaml.v3", and a "go-" prefix
+//
+// importName 返回导入在文件里使用的名字：写了别名就是别名，否则按路径推断
+// 路径并不写明包名，所以照通行习惯推断：去掉末尾的 "v2" 段、"gopkg.in/yaml.v3" 里的版本和 "go-" 前缀
+func (sourceImport SourceImport) importName() string {
+	if sourceImport.Alias != "" {
+		return sourceImport.Alias
+	}
+	name := path.Base(sourceImport.Path)
+	if versionSegmentRegexp.MatchString(name) && path.Dir(sourceImport.Path) != "." {
+		name = path.Base(path.Dir(sourceImport.Path))
+	}
+	name = strings.TrimSuffix(name, path.Ext(name))
+	return strings.TrimPrefix(name, "go-")
+}
+
+// PickPackageReference picks the name generated code uses to reach the source package
+// That is packageName, unless a source import has the same name, and takenName counts as one more import: a package named json that imports "encoding/json"
+// would give a file with two json imports, which cannot compile. The name then gains a numeric suffix, and the import states it as an alias
+//
+// PickPackageReference 定下生成的代码用哪个名字引用源包
+// 通常就是 packageName；源文件的导入或 takenName 与它同名时例外。比如 json 包引用 "encoding/json"，
+// 生成的文件里就会有两个 json，编译不过。这时名字加数字后缀，并在导入声明里写成别名
+func (sourceImports SourceImports) PickPackageReference(packageName string, takenName string) string {
+	takenNames := map[string]bool{takenName: true}
+	for _, sourceImport := range sourceImports {
+		takenNames[sourceImport.importName()] = true
+	}
+	return UniqueName(packageName, takenNames)
+}
+
+// NewPackageImport returns the import of the source package, with an alias when reference differs from the package name
+// NewPackageImport 返回源包的导入声明，引用名与包名不同时写成别名
+func NewPackageImport(packagePath string, packageName string, reference string) SourceImport {
+	if reference == packageName {
+		return SourceImport{
+			Path: packagePath,
+		}
+	}
+	return SourceImport{
+		Alias: reference,
+		Path:  packagePath,
+	}
 }
 
 // Paths returns the import paths
@@ -331,6 +399,7 @@ func MustKnownImports(sourceCode []byte, knownPaths []string) {
 	if len(unknownPaths) > 0 {
 		panic(erero.Errorf(
 			"refusing to write generated code: import path(s) %s came from guesswork, since no scanned source and no registration states them; state each one via ImportOptions.AddPkgPath / ImportOptions.AddInferredObject",
-			strings.Join(unknownPaths, ", ")))
+			strings.Join(unknownPaths, ", "),
+		))
 	}
 }

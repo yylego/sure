@@ -26,7 +26,9 @@ func TestExample3(t *testing.T) {
 	}
 
 	{ //使用 soft 软包把对象转json，再用 must 硬包把json转为对象
-		data := example2_soft.Neat(&Param{Name: "haha"})
+		data := example2_soft.Neat(&Param{
+			Name: "haha",
+		})
 		t.Log(string(data))
 
 		resX := example2_must.Bind[Param](data)
@@ -35,11 +37,13 @@ func TestExample3(t *testing.T) {
 	}
 
 	{ //当然也可以反过来用，也可以都用 soft 软的也可以都用 must 硬的，这里只是演示，根据场景自由选择
-		data := example2_must.Neat(&Param{Name: "haha"})
+		data := example2_must.Neat(&Param{
+			Name: "haha",
+		})
 		t.Log(string(data))
 
 		resX := example2_soft.Bind[Param](data)
-		require.NotNil(t, resX) //这块是需要判读的，毕竟是soft的，仅仅是忽略错误发出告警但流程继续执行
+		require.NotNil(t, resX) //这块是需要判断的，毕竟是soft的，仅仅是忽略错误发出告警但流程继续执行
 		require.Equal(t, "haha", resX.Name)
 	}
 }

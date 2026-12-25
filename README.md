@@ -3,7 +3,7 @@
 [![GitHub Workflow Status (branch)](https://img.shields.io/github/actions/workflow/status/yylego/sure/release.yml?branch=main&label=BUILD)](https://github.com/yylego/sure/actions/workflows/release.yml?query=branch%3Amain)
 [![GoDoc](https://pkg.go.dev/badge/github.com/yylego/sure)](https://pkg.go.dev/github.com/yylego/sure)
 [![Coverage Status](https://img.shields.io/coveralls/github/yylego/sure/main.svg)](https://coveralls.io/github/yylego/sure?branch=main)
-[![Supported Go Versions](https://img.shields.io/badge/Go-1.24%2B-lightgrey.svg)](https://go.dev/)
+[![Supported Go Versions](https://img.shields.io/badge/Go-1.26%2B-lightgrey.svg)](https://go.dev/)
 [![GitHub Release](https://img.shields.io/github/release/yylego/sure.svg)](https://github.com/yylego/sure/releases)
 [![Go Report Card](https://goreportcard.com/badge/github.com/yylego/sure)](https://goreportcard.com/report/github.com/yylego/sure)
 
@@ -53,7 +53,7 @@ The package provides three distinct generators, each serving different code tran
 
 - Transform existing code without modification
 - Generate type-safe wrappers with assertions
-- Keep function signatures, generics and variadic parameters
+- Keep function signatures, generic functions and variadic parameters
 
 🔧 **Flexible Integration**
 
@@ -120,7 +120,7 @@ The generated code handles assertions, enabling clean business logic.
 
 **How It Works**:
 
-1. Takes an existing struct type
+1. Takes an existing struct type (a generic one such as `Box[T]` is not supported)
 2. Scans the methods of that type in the source files
 3. Generates one wrapping class with each mode, Must and Soft as the default
 4. Each wrapping method drops the error returns and asserts them, while a method without errors gets forwarded as is
@@ -175,6 +175,7 @@ See: [sure_cls_gen example](internal/examples/example_sure_cls_gen)
 2. Takes each exported function, including those without error returns
 3. Generates new package with assertion wrappers
 4. Maintains function signatures (minus issue returns)
+5. Skips, with a warning, each function whose signature mentions an unexported type, since a distinct package cannot write that type
 
 **Example**:
 
@@ -219,10 +220,11 @@ See: [sure_pkg_gen example](internal/examples/example_sure_pkg_gen)
 
 **How It Works**:
 
-1. Takes a struct with methods
+1. Takes a struct with methods (a generic one such as `Box[T]` is not supported)
 2. Assumes a singleton instance exists
 3. Generates package-scope functions
 4. Each function delegates to singleton instance
+5. Skips, with a warning, each method whose signature mentions an unexported type, since a distinct package cannot write that type
 
 **Example**:
 
@@ -405,9 +407,11 @@ This matters because some imports cannot be deduced:
 - an alias (`timekit "time"`) matches no package name
 - `github.com/go-git/go-git/v5` is named `git`, and the path does not state the name
 
+When the source package shares its name with one it imports, such as a package named `json` that imports `encoding/json`, the generated file imports the source package with an alias (`json0`).
+
 Taking too much is safe: goimports drops what the generated code does not mention. When the finished code holds an import path that no scanned file and no registration has stated, the codegen stops and writes nothing, since such a path can have come from guesswork alone.
 
-The scan leaves out one file: the artifact this run is about to overwrite, so a past artifact's imports do not get handed down. Output from protoc-gen-go, mockgen and such stays in the scan and gets wrapped as before.
+The scan excludes test files and the artifact this run is about to overwrite. Test methods have no place in production wrappings, and a past artifact's imports do not get handed down. Non-test output from protoc-gen-go, mockgen and such stays in the scan and gets wrapped as before.
 
 Explicit registration through `ImportOptions` (`AddPkgPath` / `AddInferredObject`) remains in effect, and helps when a package appears in the generated code without appearing in the scanned sources, such as a custom exception handling package.
 
@@ -424,9 +428,13 @@ Generated files state a build constraint that breaks the deadlock:
 - **Standard build** (`go build ./...`): the generated file takes part as before
 - **Regeneration** (`go test -tags=sure_generate`): the generated file drops out, so the codegen runs and overwrites the artifact
 
-Put the matching directive above the test that regenerates:
+Put the matching directive above the test that regenerates. The first line keeps a plain `go test ./...` from rewriting the artifact while concurrent package tests read it:
 
 ```go
+//go:build sure_generate || generate
+
+package example
+
 //go:generate go test -run ^TestGenerate$ -tags=sure_generate
 func TestGenerate(t *testing.T) {
     // ...
@@ -447,9 +455,15 @@ Use `WithNoBuildDirective()` to opt out of the constraint.
 
 ---
 
+## Log Location in Generated Files
+
+A generated wrapping handles the error with `sure.Skip(1).Must(err)` (and likewise `Soft` and `Omit`), which skips the wrapping frame, so the log points at the line of business code that calls the wrapping. Code that wraps sure in one more function can use `sure.Skip(n)` too. A custom exception handling package, stated via `WithHandlerFuncReference("done")`, is called as it is, such as `done.Must(err)`, so its log points at the wrapping unless the package skips that frame itself.
+
+---
+
 ## Best Practices
 
-### When to Use Must Mode
+### Must Mode Scenarios
 
 Use `sure.MUST` when:
 
@@ -458,7 +472,7 @@ Use `sure.MUST` when:
 - During initialization and setup
 - In test code
 
-### When to Use Soft Mode
+### Soft Mode Scenarios
 
 Use `sure.SOFT` when:
 
@@ -467,7 +481,7 @@ Use `sure.SOFT` when:
 - In production with fallback logic
 - When monitoring issues without interruption
 
-### When to Use Omit Mode
+### Omit Mode Scenarios
 
 Use `sure.OMIT` when:
 
@@ -552,11 +566,11 @@ New code contributions, follow this process:
 2. **Clone**: Clone the forked project (`git clone https://github.com/yourname/repo-name.git`).
 3. **Navigate**: Navigate to the cloned project (`cd repo-name`)
 4. **Branch**: Create a feature branch (`git checkout -b feature/xxx`).
-5. **Code**: Implement the changes with comprehensive tests
+5. **Code**: Implement the changes, with tests on the main use cases
 6. **Testing**: (Golang project) Ensure tests pass (`go test ./...`) and follow Go code style conventions
 7. **Documentation**: Update documentation to support client-facing changes
 8. **Stage**: Stage changes (`git add .`)
-9. **Commit**: Commit changes (`git commit -m "Add feature xxx"`) ensuring backward compatible code
+9. **Commit**: Commit changes (`git commit -m "Add feature xxx"`)
 10. **Push**: Push to the branch (`git push origin feature/xxx`).
 11. **PR**: Open a merge request on GitHub (on the GitHub webpage) with detailed description.
 

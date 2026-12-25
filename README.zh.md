@@ -3,7 +3,7 @@
 [![GitHub Workflow Status (branch)](https://img.shields.io/github/actions/workflow/status/yylego/sure/release.yml?branch=main&label=BUILD)](https://github.com/yylego/sure/actions/workflows/release.yml?query=branch%3Amain)
 [![GoDoc](https://pkg.go.dev/badge/github.com/yylego/sure)](https://pkg.go.dev/github.com/yylego/sure)
 [![Coverage Status](https://img.shields.io/coveralls/github/yylego/sure/main.svg)](https://coveralls.io/github/yylego/sure?branch=main)
-[![Supported Go Versions](https://img.shields.io/badge/Go-1.24%2B-lightgrey.svg)](https://go.dev/)
+[![Supported Go Versions](https://img.shields.io/badge/Go-1.26%2B-lightgrey.svg)](https://go.dev/)
 [![GitHub Release](https://img.shields.io/github/release/yylego/sure.svg)](https://github.com/yylego/sure/releases)
 [![Go Report Card](https://goreportcard.com/badge/github.com/yylego/sure)](https://goreportcard.com/report/github.com/yylego/sure)
 
@@ -53,7 +53,7 @@
 
 - 无需修改即可转换现有代码
 - 生成类型安全的断言包装
-- 保留函数签名、泛型和可变参数
+- 保留函数签名、泛型函数和可变参数
 
 🔧 **灵活集成**
 
@@ -120,7 +120,7 @@ data := config.Must().Read("config.json")
 
 **工作原理**：
 
-1. 获取现有的结构体类型
+1. 获取现有的结构体类型（不支持 `Box[T]` 这样的泛型类型）
 2. 扫描源文件里该类型的方法
 3. 每种模式生成一个包装类，默认生成 Must 和 Soft
 4. 每个包装方法去掉 error 返回值、改为断言，不返回 error 的方法原样转发
@@ -175,6 +175,7 @@ func (T *DBMust) Close() // 遇到问题时 panic
 2. 取出每个导出函数，不论是否返回 error
 3. 生成带有断言包装的新包
 4. 维护函数签名（减去问题返回）
+5. 签名里带未导出类型的函数会跳过并告警，因为另一个包写不出那个类型
 
 **示例**：
 
@@ -219,10 +220,11 @@ func Validate(cfg *Config) // 遇到问题时 panic
 
 **工作原理**：
 
-1. 获取带有方法的结构体
+1. 获取带有方法的结构体（不支持 `Box[T]` 这样的泛型类型）
 2. 假设存在单例实例
 3. 生成包作用域函数
 4. 每个函数委托给单例实例
+5. 签名里带未导出类型的方法会跳过并告警，因为另一个包写不出那个类型
 
 **示例**：
 
@@ -398,16 +400,18 @@ response, err := Get("/api/data")
 
 ### 导入自动搬运，无需手工登记
 
-生成器把方法签名当文本从源文件抄出来，所以签名里的外部类型（如 `plumbing.Hash`）需要对应的导入。这些导入**由生成器自动从源文件的导入块搬过来**，包括别名。
+生成器把方法签名当文本从源文件抄出来，所以签名里的外部类型（如 `plumbing.Hash`）需要对应的导入声明。这些导入声明**由生成器自动从源文件的导入块搬过来**，包括别名。
 
 这一点很要紧，因为有些导入是推不出来的：
 
 - 别名（`timekit "time"`）不对应任何包名
 - `github.com/go-git/go-git/v5` 的包名是 `git`，路径与包名互相推不出来
 
+源包与它引用的包同名时，比如名叫 `json` 的包引用 `encoding/json`，生成的文件会给源包起一个别名（`json0`）。
+
 搬多了无妨——生成代码没用到的导入会被 goimports 剪掉。若成品里出现"既非来自源文件、也非调用方登记"的导入路径，生成器会报错且不写盘，因为那只可能是猜出来的。
 
-扫描只留出一个文件不看：本轮即将被覆写的那个产物，于是上一轮产物的导入不会被一代代传下去。protoc-gen-go、mockgen 之类工具的产物照常参与扫描、照常被包装。
+扫描跳过测试文件，以及当前这轮即将被覆写的产物。测试方法不会进入正式包装代码，上一轮产物的导入也不会被一代代传下去。protoc-gen-go、mockgen 等工具的非测试产物照常参与扫描、照常被包装。
 
 `ImportOptions` 的手工登记（`AddPkgPath` / `AddInferredObject`）依然有效，用于登记源文件之外的包，比如自定义的错误处理函数所在的包。
 
@@ -424,9 +428,13 @@ response, err := Get("/api/data")
 - **普通编译**（`go build ./...`）：生成文件正常参与编译
 - **重新生成**（`go test -tags=sure_generate`）：生成文件被排除，生成器照样跑得起来并覆盖产物
 
-把对应指令写在生成器测试上方：
+把对应指令写在生成器测试上方。首行的构建约束让普通的 `go test ./...` 不会改写产物，避免其他包正好在读它：
 
 ```go
+//go:build sure_generate || generate
+
+package example
+
 //go:generate go test -run ^TestGenerate$ -tags=sure_generate
 func TestGenerate(t *testing.T) {
     // ...
@@ -447,9 +455,15 @@ go generate ./...
 
 ---
 
+## 生成文件的日志位置
+
+生成的包装函数用 `sure.Skip(1).Must(err)` 处理错误（`Soft`、`Omit` 也一样），跳过包装函数这一帧，日志就指向业务代码里调用包装函数的那一行。自己写的代码要是也在 sure 外面再包一层函数，同样可以用 `sure.Skip(n)`。用 `WithHandlerFuncReference("done")` 指定的自定义异常处理包按原样调用，比如 `done.Must(err)`，除非这个包自己跳过包装函数这一帧，否则日志指向包装函数。
+
+---
+
 ## 最佳实践
 
-### 何时使用 Must 模式
+### Must 模式适用场景
 
 在以下情况使用 `sure.MUST`：
 
@@ -458,7 +472,7 @@ go generate ./...
 - 初始化和设置期间
 - 在测试代码中
 
-### 何时使用 Soft 模式
+### Soft 模式适用场景
 
 在以下情况使用 `sure.SOFT`：
 
@@ -467,7 +481,7 @@ go generate ./...
 - 在生产环境中有回退逻辑
 - 在不中断的情况下监控问题
 
-### 何时使用 Omit 模式
+### Omit 模式适用场景
 
 在以下情况使用 `sure.OMIT`：
 
@@ -552,11 +566,11 @@ MIT 许可证 - 详见 [LICENSE](LICENSE)。
 2. **克隆**：克隆 Fork 的项目（`git clone https://github.com/yourname/repo-name.git`）
 3. **导航**：进入克隆的项目（`cd repo-name`）
 4. **分支**：创建功能分支（`git checkout -b feature/xxx`）
-5. **编码**：实现您的更改并编写全面的测试
+5. **编码**：实现您的更改，并给主要用法写测试
 6. **测试**：（Golang 项目）确保测试通过（`go test ./...`）并遵循 Go 代码风格约定
 7. **文档**：面向用户的更改需要更新文档
 8. **暂存**：暂存更改（`git add .`）
-9. **提交**：提交更改（`git commit -m "Add feature xxx"`）确保向后兼容的代码
+9. **提交**：提交更改（`git commit -m "Add feature xxx"`）
 10. **推送**：推送到分支（`git push origin feature/xxx`）
 11. **PR**：在 GitHub 上打开 Merge Request（在 GitHub 网页上）并提供详细描述
 

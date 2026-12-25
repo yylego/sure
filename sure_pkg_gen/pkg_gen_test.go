@@ -15,15 +15,6 @@ import (
 	"github.com/yylego/syntaxgo/syntaxgo_reflect"
 )
 
-// TestMain is the test suite main function
-// Runs the test suite in sure_pkg_gen package
-//
-// TestMain 是测试套件的主函数
-// 运行 sure_pkg_gen 包中的测试套件
-func TestMain(m *testing.M) {
-	m.Run()
-}
-
 // ObjectType is a test type used in tests
 // Demonstrates package generation capabilities
 //
@@ -40,21 +31,16 @@ func DemoFunction(objectType *ObjectType) *ObjectType {
 	return objectType
 }
 
-// TestGenerateSureFunctions tests the GenerateSureFunctions function
-// Verifies that functions can be extracted and wrapped with error handling
-// Uses test types to validate function generation
-//
-// TestGenerateSureFunctions 测试 GenerateSureFunctions 函数
-// 验证可以提取函数并包装错误处理
-// 使用测试类型验证函数生成
-func TestGenerateSureFunctions(t *testing.T) {
+// TestGenerateFunctionCodes checks functions get extracted from a source file and wrapped
+// TestGenerateFunctionCodes 检查能从源文件提取函数并包装
+func TestGenerateFunctionCodes(t *testing.T) {
 	path := runpath.Path()
 
 	pkgPath := syntaxgo_reflect.GetPkgPathV2[ObjectType]()
 
 	config := NewSurePackageConfig(runpath.PARENT.Path(), sure.MUST, pkgPath)
 
-	sureFunctions := GenerateSureFunctions(config, path)
+	sureFunctions := generateFunctionCodes(config, path)
 
 	for _, sureFunction := range sureFunctions {
 		t.Log(sureFunction)
@@ -62,15 +48,11 @@ func TestGenerateSureFunctions(t *testing.T) {
 	require.Contains(t, strings.Join(sureFunctions, "\n"), "func DemoFunction(objectType *sure_pkg_gen.ObjectType) *sure_pkg_gen.ObjectType")
 }
 
-// TestGeneratedFileNameTrimsTheExactExtension guards the output-file naming: the
-// mode suffix must attach right before the trailing ".go", using TrimSuffix.
-// A source file whose name contains ".go" in the middle (e.g. "x.gogen.go")
-// would break the old strings.Replace(name, ".go", …) path — it hits the first
-// ".go" and yields "x_must.gogen.go" instead of "x.gogen_must.go".
+// TestGeneratedFileNameTrimsTheExactExtension checks the mode suffix attaches right before the trailing ".go"
+// even when the file name holds one more ".go" in the middle: "x.gogen.go" gives "x.gogen_must.go"
 //
-// TestGeneratedFileNameTrimsTheExactExtension 守护输出文件命名：模式后缀必须精确接在结尾的 ".go" 前
-// （用 TrimSuffix）。文件名中间含 ".go"（如 "x.gogen.go"）时，旧的 strings.Replace(name, ".go", …)
-// 会命中中间那处、生成 "x_must.gogen.go" 而非 "x.gogen_must.go"。
+// TestGeneratedFileNameTrimsTheExactExtension 检查模式后缀精确接在结尾的 ".go" 前，
+// 文件名中间另含 ".go" 时也一样："x.gogen.go" 得到 "x.gogen_must.go"
 func TestGeneratedFileNameTrimsTheExactExtension(t *testing.T) {
 	sourceRoot := t.TempDir()
 	src := `package demo
@@ -85,9 +67,6 @@ func Do() error { return nil }
 	outRoot := filepath.Join(sourceRoot, "demo_must")
 	_, err := os.Stat(filepath.Join(outRoot, "x.gogen_must.go"))
 	require.NoError(t, err, "suffix must attach before the trailing .go")
-
-	_, err = os.Stat(filepath.Join(outRoot, "x_must.gogen.go"))
-	require.True(t, os.IsNotExist(err), "must not replace a middle .go (the old strings.Replace bug)")
 }
 
 // TestGeneratedFromNamesTheCallSite checks the "Generated from:" line names the code that calls GenerateSurePackageFiles
@@ -175,12 +154,10 @@ func TestGeneratePackageCarriesSourceImports(t *testing.T) {
 // TestGenerateTypeQualification guards package-qualification of source types in
 // generated wrappings. Each exported type of the source package must gain the
 // package prefix, including inside composite types (slices, maps, arrays, channels,
-// pointers, variadics). Prevents regression of the naive string resolution that
-// mishandled variadic ("name ... ...type") and dropped the prefix on []T / map.
+// pointers, variadics).
 //
 // TestGenerateTypeQualification 守护生成包装器时源类型的包限定。
 // 源包的每个导出类型都必须加包前缀，包括复合类型（切片、map、数组、通道、指针、可变参数）内部。
-// 防止旧字符串解析器的缺陷再现：可变参数写成 "name ... ...type"、[]T / map 漏掉前缀。
 func TestGenerateTypeQualification(t *testing.T) {
 	root := t.TempDir()
 	src := `package demo
@@ -207,7 +184,7 @@ func TakeSlice(items []Item) (int, error) { return 0, nil }
 	require.NoError(t, os.WriteFile(path, []byte(src), 0o644))
 
 	cfg := NewSurePackageConfig(root, sure.MUST, "example.com/demo")
-	code := strings.Join(GenerateSureFunctions(cfg, path), "\n")
+	code := strings.Join(generateFunctionCodes(cfg, path), "\n")
 
 	require.NotContains(t, code, "... ...", "variadic must not double the ellipsis")
 
@@ -229,12 +206,11 @@ func TakeSlice(items []Item) (int, error) { return 0, nil }
 }
 
 // TestGenerateGenericConstraintQualification guards that a generic constraint
-// referencing a source-package type gets the package prefix. The naive path
-// copied the type-param set verbatim, so `func F[T Numeric]` emitted an
-// undefined `Numeric` inside the generated package.
+// referencing a source-package type gets the package prefix, since a bare
+// Numeric is undefined inside the generated package.
 //
-// TestGenerateGenericConstraintQualification 守护泛型约束里引用源包类型时会加包前缀。
-// 旧写法把类型参数列表原样拷贝，`func F[T Numeric]` 会在生成包里留下未定义的 Numeric。
+// TestGenerateGenericConstraintQualification 守护泛型约束里引用源包类型时会加包前缀，
+// 因为不带前缀的 Numeric 在生成包里没有定义。
 func TestGenerateGenericConstraintQualification(t *testing.T) {
 	root := t.TempDir()
 	src := `package demo
@@ -249,7 +225,7 @@ func Echo[T any](v T) (T, error) { return v, nil }
 	require.NoError(t, os.WriteFile(path, []byte(src), 0o644))
 
 	cfg := NewSurePackageConfig(root, sure.MUST, "example.com/demo")
-	code := strings.Join(GenerateSureFunctions(cfg, path), "\n")
+	code := strings.Join(generateFunctionCodes(cfg, path), "\n")
 
 	// The exported constraint Numeric must be qualified; a builtin such as any remains bare.
 	require.Contains(t, code, "func Sum[T demo.Numeric]")
@@ -258,11 +234,11 @@ func Echo[T any](v T) (T, error) { return v, nil }
 }
 
 // TestGenerateNameCollisionAvoidance guards that synthesized names (err/res/arg)
-// does not clash with a source input name. `func F(err int) error` used to emit
-// `err:=demo.F(err)` — no new variable on the := left side, a compile error.
+// do not clash with a source input name: `err:=demo.F(err)` has no new variable
+// on the := left side, a compile error.
 //
-// TestGenerateNameCollisionAvoidance 守护合成名（err/res/arg）不与源参数名撞车。
-// `func F(err int) error` 曾生成 `err:=demo.F(err)` —— := 左侧无新变量，编译报错。
+// TestGenerateNameCollisionAvoidance 守护合成名（err/res/arg）不与源参数名撞车：
+// `err:=demo.F(err)` 的 := 左侧无新变量，编译报错。
 func TestGenerateNameCollisionAvoidance(t *testing.T) {
 	root := t.TempDir()
 	src := `package demo
@@ -273,7 +249,7 @@ func Take(err int) error { return nil }
 	require.NoError(t, os.WriteFile(path, []byte(src), 0o644))
 
 	cfg := NewSurePackageConfig(root, sure.MUST, "example.com/demo")
-	code := strings.Join(GenerateSureFunctions(cfg, path), "\n")
+	code := strings.Join(generateFunctionCodes(cfg, path), "\n")
 
 	require.NotContains(t, code, "err:=demo.Take(err)", "the synthesized error name must not reuse the input name")
 	require.Contains(t, code, "demo.Take(err)", "the input must get forwarded to the invocation just the same")
@@ -299,7 +275,7 @@ func Attach(callback func(Item) error) error { return nil }
 	require.NoError(t, os.WriteFile(path, []byte(src), 0o644))
 
 	cfg := NewSurePackageConfig(root, sure.MUST, "example.com/demo")
-	code := strings.Join(GenerateSureFunctions(cfg, path), "\n")
+	code := strings.Join(generateFunctionCodes(cfg, path), "\n")
 
 	require.Contains(t, code, "func(demo.Item) error")
 	require.NotContains(t, code, "func(Item) error")
@@ -324,15 +300,86 @@ func Take(_ int, s string) error { return nil }
 	require.NoError(t, os.WriteFile(path, []byte(src), 0o644))
 
 	cfg := NewSurePackageConfig(root, sure.MUST, "example.com/demo")
-	code := strings.Join(GenerateSureFunctions(cfg, path), "\n")
+	code := strings.Join(generateFunctionCodes(cfg, path), "\n")
 	t.Log("\n" + code)
 
 	require.Contains(t, code, "func Count() (res0 int)")
 	require.Contains(t, code, "return res0")
 	require.Contains(t, code, "n,err:=demo.Check()")
-	require.Contains(t, code, "sure.Must(err)")
+	require.Contains(t, code, "sure.Skip(1).Must(err)")
 	require.Contains(t, code, "func Take(arg0 int,s string)")
 	require.Contains(t, code, "demo.Take(arg0,s)")
+}
+
+// TestGenerateNamesLeavePackagesVisible guards that inputs and results named the same as the source package and the error handling package get new names
+// The wrapping calls demo.F and sure.Skip(1).Must, and such an input would hide the package
+//
+// TestGenerateNamesLeavePackagesVisible 守护与源包、错误处理包同名的参数和返回值会另起名字
+// 包装代码要调用 demo.F 和 sure.Skip(1).Must，这样的参数会把包遮住
+func TestGenerateNamesLeavePackagesVisible(t *testing.T) {
+	root := t.TempDir()
+	src := `package demo
+
+func Load(demo string, sure bool) error { return nil }
+
+func Count() (demo int, err error) { return 0, nil }
+`
+	path := filepath.Join(root, "demo.go")
+	require.NoError(t, os.WriteFile(path, []byte(src), 0o644))
+
+	cfg := NewSurePackageConfig(root, sure.MUST, "example.com/demo")
+	code := strings.Join(generateFunctionCodes(cfg, path), "\n")
+	t.Log("\n" + code)
+
+	require.Contains(t, code, "func Load(demo0 string,sure0 bool)")
+	require.Contains(t, code, "demo.Load(demo0,sure0)")
+	require.Contains(t, code, "func Count() (demo0 int)")
+	require.Contains(t, code, "return demo0")
+}
+
+// TestGeneratePackageWithSameNameImport checks a source package named the same as one it imports gets an alias in the output, since two imports cannot share a name
+// TestGeneratePackageWithSameNameImport 检查源包与它引用的包同名时，产物里的源包会带别名，因为两条导入不能同名
+func TestGeneratePackageWithSameNameImport(t *testing.T) {
+	sourceRoot := t.TempDir()
+	src := `package json
+
+import "encoding/json"
+
+type Codec struct{}
+
+func Read(dec *json.Decoder, codec Codec) (*Codec, error) { return &codec, nil }
+`
+	require.NoError(t, os.WriteFile(filepath.Join(sourceRoot, "json.go"), []byte(src), 0o644))
+
+	GenerateSurePackage(sourceRoot, sure.MUST, "example.com/json")
+
+	code := string(rese.V1(os.ReadFile(filepath.Join(sourceRoot, "json_must", "json_must.go"))))
+	t.Log("\n" + code)
+
+	require.Contains(t, code, "\t\"encoding/json\"\n")
+	require.Contains(t, code, "\tjson0 \"example.com/json\"\n")
+	require.Contains(t, code, "func Read(dec *json.Decoder, codec json0.Codec) *json0.Codec {")
+	require.Contains(t, code, "json0.Read(dec, codec)")
+}
+
+// TestGenerateSkipsUnexportedTypes checks a function whose signature mentions an unexported type gets left out, since the generated package cannot write that type
+// TestGenerateSkipsUnexportedTypes 检查签名里带未导出类型的函数会被跳过，因为生成的包写不出那个类型
+func TestGenerateSkipsUnexportedTypes(t *testing.T) {
+	root := t.TempDir()
+	src := `package demo
+
+type box struct{}
+
+func Open() (*box, error) { return nil, nil }
+
+func Close(name string) error { return nil }
+`
+	path := filepath.Join(root, "demo.go")
+	require.NoError(t, os.WriteFile(path, []byte(src), 0o644))
+
+	codes := generateFunctionCodes(NewSurePackageConfig(root, sure.MUST, "example.com/demo"), path)
+	require.Len(t, codes, 1)
+	require.Contains(t, codes[0], "func Close(name string)")
 }
 
 // TestGeneratePackageSkipsDirsNamedGo checks a DIR whose name ends in .go gets skipped instead of read as a file

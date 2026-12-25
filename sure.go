@@ -39,7 +39,7 @@ const (
 // ErrorHandlingModes 返回 sure 声明的全部模式，顺序与上面一致。
 //
 // 生成器把模式写成被包装类型上的一个方法，所以要认出"哪个方法是生成出来的入口"，得拿全集来比
-// 本轮想生成的那几个回答不了这个问题，因为上一轮完全可能写下一个本轮不再要的模式
+// 仅凭当前要生成的模式无法作出判断，因为上一轮可能生成过当前不再需要的模式
 // 返回的是新切片，调用方拿去排序或截断都不会动到下一个调用方那份
 func ErrorHandlingModes() []ErrorHandlingMode {
 	return []ErrorHandlingMode{MUST, SOFT, OMIT}
@@ -54,7 +54,7 @@ func ErrorHandlingModes() []ErrorHandlingMode {
 // 用于异常不可接受且程序应停止的情况
 func Must(err error) {
 	if err != nil {
-		zaplog.LOGS.Skip1.Panic("must", zap.Error(err))
+		zaplog.LOGS.Skip1.WithOptions(zaplog.WithPanicCause(err)).Panic("must", zap.Error(err)) // Panics with the error itself, so recover() gets it back // 用这个错误本身 panic，recover() 拿到的就是它
 	}
 }
 
@@ -79,7 +79,47 @@ func Soft(err error) {
 // 忽略异常并继续执行而不采取行动
 // 用于可以安全忽略异常的情况
 func Omit(err error) {
-	if err != nil {
-		_ = err // Just ignore the exception // 仅忽略异常
+	_ = err // Just ignore the exception // 仅忽略异常
+}
+
+// SkipModes gives Must, Soft and Omit with a count of frames to skip when invoked through a wrapping function
+// The generated wrappings invoke sure.Skip(1).Must(err), so the log points at the code that invokes the wrapping, not at the wrapping
+//
+// SkipModes 提供带跳过帧数的 Must、Soft 和 Omit，给经过一层包装函数再调用它们的代码用
+// 生成的包装函数调用 sure.Skip(1).Must(err)，日志就指向调用包装函数的代码，而不是包装函数本身
+type SkipModes struct {
+	skip int // Frames to skip above the code that calls the mode // 从调用模式的代码再往上跳过的帧数
+}
+
+// Skip returns the modes that report skip frames above the code that calls them
+// Skip(0).Must(err) acts the same as Must(err)
+//
+// Skip 返回的模式，日志位置是调用它们的代码再往上 skip 层
+// Skip(0).Must(err) 与 Must(err) 效果一样
+func Skip(skip int) *SkipModes {
+	return &SkipModes{
+		skip: skip,
 	}
+}
+
+// Must crashes the program when an exception occurs, see Must
+// Must 当发生异常时使程序崩溃，见 Must
+func (m *SkipModes) Must(err error) {
+	if err != nil {
+		zaplog.LOGS.Skip(1+m.skip).WithOptions(zaplog.WithPanicCause(err)).Panic("must", zap.Error(err))
+	}
+}
+
+// Soft logs a warning when an exception occurs but continues execution, see Soft
+// Soft 当发生异常时记录警告但继续执行，见 Soft
+func (m *SkipModes) Soft(err error) {
+	if err != nil {
+		zaplog.LOGS.Skip(1+m.skip).Warn("soft", zap.Error(err))
+	}
+}
+
+// Omit silences exceptions without logging and without crashing, see Omit
+// Omit 静默异常，不记录且不崩溃，见 Omit
+func (m *SkipModes) Omit(err error) {
+	_ = err // Just ignore the exception // 仅忽略异常
 }

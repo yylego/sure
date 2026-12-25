@@ -1,3 +1,5 @@
+//go:build sure_generate || generate
+
 package example2_stub1
 
 import (

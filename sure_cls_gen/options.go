@@ -38,13 +38,13 @@ const (
 // 通过 With* 方法提供流式 API 使配置简单
 type ClassGenOptions struct {
 	SourceRootPath       string                   // Source code path (required) // 源代码路径（必需）
-	NewClassName         string                   // Direct class name when generating single class // 生成单个类时的直接类名
+	NewClassName         string                   // Exact class name, suits one object with one mode // 直接指定的类名，只适合一个对象配一种模式
 	NewClassNameParts    string                   // Name parts to insert into generated class names // 插入生成类名中的名称片段
 	NamingPatternType    NamingPattern            // Naming convention pattern // 命名约定模式
 	ReceiverVariableName string                   // Method context variable name (e.g., 'a' in func (a *A)) // 方法中的接收器变量名（例如，func (a *A) 中的 'a'）
-	ErrorHandlerFuncName string                   // Custom error handling function name // 自定义错误处理函数名
+	HandlerFuncReference string                   // Custom error handling reference, such as "done", placed ahead of .Must and .Soft // 自定义错误处理函数的引用前缀，如 "done"，写在 .Must 和 .Soft 前面
 	ErrorHandlingModes   []sure.ErrorHandlingMode // Error handling modes to generate // 要生成的错误处理模式
-	GoBuildDirective     string                   // go:build directive for the generated file, blank falls back to sure.DirectiveSkipGenerate // 生成文件的 go:build 指令，留空则回退到 sure.DirectiveSkipGenerate
+	GoBuildDirective     string                   // go:build directive on the generated file, blank falls back to sure.DirectiveSkipGenerate // 生成文件的 go:build 指令，留空则回退到 sure.DirectiveSkipGenerate
 
 	// States if the config settled the build constraint question, which a blank GoBuildDirective cannot show on its own
 	// Set via WithGoBuildDirective and WithNoBuildDirective, so a bare struct value leaves it false and picks up the default
@@ -54,17 +54,6 @@ type ClassGenOptions struct {
 	// 由 WithGoBuildDirective 与 WithNoBuildDirective 置上，于是直接写结构体字面量时它为 false、从而吃到默认值
 	// 详见 utils.PickGoBuildDirective
 	directiveChosen bool
-
-	// Artifact this run is about to write, so the source scan can leave it alone
-	// GenerateClasses sets it from the enclosing config, since the output path lives there while the scan happens down here
-	// Blank where calling code reaches GenerateClassCodeWithErrorHandling on its own, which keeps that exported entrance acting as it once did
-	// See utils.IsOutputFile
-	//
-	// 本次将要写入的产物文件，好让源码扫描绕开它
-	// 由 GenerateClasses 从外层配置填进来——输出路径在外层，而扫描发生在这一层
-	// 调用方自行调用 GenerateClassCodeWithErrorHandling 时它为空，于是那个导出入口的行为一如既往
-	// 详见 utils.IsOutputFile
-	outputPath string
 }
 
 // NewClassGenOptions creates a new ClassGenOptions with the source root path
@@ -95,7 +84,7 @@ func NewClassGenOptions(srcRoot string) *ClassGenOptions {
 //
 // WithGoBuildDirective 设置写入生成文件的 go:build 指令
 // 要写取反的标签（如 sure.DirectiveSkipGenerate），因为漏掉开头的 "!" 会反过来让产物在每次普通构建里都被排除掉
-// 传入 "!sure_generate"（sure.DirectiveSkipGenerate）可保持重新生成不被卡住
+// 将参数设为 "!sure_generate"（sure.DirectiveSkipGenerate）可保持重新生成不被卡住
 // 返回自身以允许方法链式调用
 func (cfg *ClassGenOptions) WithGoBuildDirective(goBuildDirective string) *ClassGenOptions {
 	cfg.GoBuildDirective = goBuildDirective
@@ -120,12 +109,12 @@ func (cfg *ClassGenOptions) WithNoBuildDirective() *ClassGenOptions {
 	return cfg
 }
 
-// WithNewClassName sets the direct class name when generating a single class
-// Allows specifying the exact class name instead of using patterns
+// WithNewClassName sets the exact class name instead of building one from the naming pattern
+// Suits one object with one mode: state that mode via MoreErrorHandlingModes, since the default comes with Must and Soft, and two classes cannot share a name
 // Returns self to allow method chaining
 //
-// WithNewClassName 在生成单个类时设置直接类名
-// 提供一种指定确切类名而不使用模式的方法
+// WithNewClassName 直接指定类名，不再按命名约定拼接
+// 只适合一个对象配一种模式：默认会生成 Must 和 Soft 两个类，而两个类不能同名，所以要用 MoreErrorHandlingModes 写明只要哪一种
 // 返回自身以允许方法链式调用
 func (cfg *ClassGenOptions) WithNewClassName(newClassName string) *ClassGenOptions {
 	cfg.NewClassName = newClassName
@@ -168,15 +157,17 @@ func (cfg *ClassGenOptions) WithReceiverVariableName(receiverVariableName string
 	return cfg
 }
 
-// WithErrorHandlerFuncName sets a custom error handling function name
-// Allows using custom error handling instead of default sure package functions
+// WithHandlerFuncReference sets the prefix used when calling error handling functions, "sure" as the default
+// With "done" the generated code calls done.Must(err), and with "demo.NODE" it calls demo.NODE.Must(err)
+// State the package it comes from via ImportOptions
 // Returns self to allow method chaining
 //
-// WithErrorHandlerFuncName 设置自定义错误处理函数名
-// 允许使用自定义错误处理而不是默认的 sure 包函数
+// WithHandlerFuncReference 设置调用错误处理函数时使用的前缀，默认是 "sure"
+// 写 "done" 时生成的代码调用 done.Must(err)，写 "demo.NODE" 时调用 demo.NODE.Must(err)
+// 它所在的包要通过 ImportOptions 登记
 // 返回自身以允许方法链式调用
-func (cfg *ClassGenOptions) WithErrorHandlerFuncName(errorHandlerFuncName string) *ClassGenOptions {
-	cfg.ErrorHandlerFuncName = errorHandlerFuncName
+func (cfg *ClassGenOptions) WithHandlerFuncReference(handlerFuncReference string) *ClassGenOptions {
+	cfg.HandlerFuncReference = handlerFuncReference
 	return cfg
 }
 
@@ -211,8 +202,8 @@ func (cfg *ClassGenOptions) GetErrorHandlingModes() []sure.ErrorHandlingMode {
 // Combines object type name with error handling mode using naming pattern
 // Returns formatted class name as a string
 //
-// GenerateNewClassName 根据模式和模式创建新类名
-// 使用命名模式将对象类型名与错误处理模式组合
+// GenerateNewClassName 根据命名约定和错误处理模式创建新类名
+// 按命名约定把对象类型名与错误处理模式名组合起来
 // 返回格式化的类名作为字符串
 func (cfg *ClassGenOptions) GenerateNewClassName(objectType reflect.Type, errorHandlingMode sure.ErrorHandlingMode) string {
 	modeName := string(errorHandlingMode)
@@ -234,7 +225,7 @@ func (cfg *ClassGenOptions) GenerateNewClassName(objectType reflect.Type, errorH
 			return objectType.Name() + cfg.NewClassNameParts + modeName
 		}
 		// A pattern outside the set above is a mistake in calling code, so name it instead of picking some pattern in its place
-		// 不在上面那组里的模式是调用方写错了，指名报出来，而不是随手换一种模式顶上
+		// 不在上面那组里的模式属于调用方的书写错误，指名报出来，而不是随手换一种模式顶上
 		panic(erero.Errorf("unknown naming pattern %q", cfg.NamingPatternType))
 	})
 }

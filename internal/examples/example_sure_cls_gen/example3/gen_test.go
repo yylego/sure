@@ -1,3 +1,5 @@
+//go:build sure_generate || generate
+
 package example3
 
 import (
@@ -15,7 +17,7 @@ import (
 func TestGenerate(t *testing.T) {
 	cfg := &sure_cls_gen.ClassGenConfig{
 		ClassGenOptions: sure_cls_gen.NewClassGenOptions(runpath.PARENT.Path()).
-			WithErrorHandlerFuncName("example3_custom.NODE"),
+			WithHandlerFuncReference("example3_custom.NODE"),
 		PackageName: syntaxgo.CurrentPackageName(),
 		ImportOptions: syntaxgo_ast.NewPackageImportOptions().
 			AddInferredObject(example3_custom.SureClass{}),

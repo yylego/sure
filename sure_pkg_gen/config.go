@@ -29,7 +29,7 @@ type SurePackageGenConfig struct {
 	//
 	// 这里默认留空，与 sure_cls_gen、cls_stub_gen 不同，原因在产物的位置
 	// 那两个把产物写进"被包装代码所在的包"，与负责重新生成的测试同住，于是产物一坏那个测试就跑不起来，得靠约束解锁
-	// 本生成器写的是独立的兄弟包，而驱动它的测试留在源包里，产物坏了也不妨碍生成器再跑，没有锁可解
+	// sure_pkg_gen 将产物写入独立的兄弟包，驱动生成器的测试留在源包中，因此即使产物无法编译，生成器仍可运行，无需通过构建约束解除阻碍
 	// 若你的输出落在会卡住的地方，仍可用 WithGoBuildDirective 主动写上。参见 sure.DirectiveSkipGenerate
 	GoBuildDirective string
 
@@ -150,7 +150,7 @@ func (c *SurePackageGenConfig) WithOutputRoot(outputRoot string) *SurePackageGen
 //
 // WithGoBuildDirective 设置写入生成文件的 go:build 指令
 // 要写取反的标签（如 sure.DirectiveSkipGenerate），因为漏掉开头的 "!" 会反过来让产物在每次普通构建里都被排除掉
-// 这里默认留空，所以这是个主动开关——本生成器为何与另外两个不同，见该字段的说明
+// 这里默认留空，所以这是个主动开关——这个生成器为何与另外两个不同，见该字段的说明
 // 返回自身以允许方法链式调用
 func (c *SurePackageGenConfig) WithGoBuildDirective(goBuildDirective string) *SurePackageGenConfig {
 	c.GoBuildDirective = goBuildDirective

@@ -36,8 +36,14 @@ import (
 )
 `)
 	require.Equal(t, SourceImports{
-		{Alias: "", Path: "strconv"},
-		{Alias: "timekit", Path: "time"},
+		{
+			Alias: "",
+			Path:  "strconv",
+		},
+		{
+			Alias: "timekit",
+			Path:  "time",
+		},
 	}, CollectFileImports(astFile))
 }
 
@@ -80,8 +86,14 @@ func (p *Probe) Name() string { return strconv.Itoa(2) }
 `),
 	}
 	require.Equal(t, SourceImports{
-		{Alias: "", Path: "strconv"},
-		{Alias: "timekit", Path: "time"},
+		{
+			Alias: "",
+			Path:  "strconv",
+		},
+		{
+			Alias: "timekit",
+			Path:  "time",
+		},
 	}, tuples.MergeSourceImports())
 }
 
@@ -142,7 +154,12 @@ func (p *Probe) Send() *store.Client { return nil }
 func TestFormatImportBlock(t *testing.T) {
 	require.Equal(t, "", SourceImports{}.FormatImportBlock())
 
-	block := SourceImports{{Path: "strconv"}, {Alias: "timekit", Path: "time"}}.FormatImportBlock()
+	block := SourceImports{{
+		Path: "strconv",
+	}, {
+		Alias: "timekit",
+		Path:  "time",
+	}}.FormatImportBlock()
 	require.Contains(t, block, "\"strconv\"")
 	require.Contains(t, block, "timekit \"time\"")
 }
@@ -205,7 +222,7 @@ func TestMustKnownImportsAcceptsStatedPaths(t *testing.T) {
 //
 // TestMustKnownImportsRejectsGuessedPath 检查谁也没写过的路径会把流程停住
 // 那正是这道护栏要抓的事故形状：导入环节用猜测去填缺口，
-// 把一条错误路径（少了 /v5）落进一个编译不过的文件里
+// 把一条错误路径（缺少 /v5）落进一个编译不过的文件里
 func TestMustKnownImportsRejectsGuessedPath(t *testing.T) {
 	source := []byte("package probe\n\nimport \"github.com/go-git/go-git/plumbing\"\n")
 	require.Panics(t, func() {
@@ -234,10 +251,10 @@ func TestIsOutputFileNamesTheArtifactAndSparesTheRest(t *testing.T) {
 }
 
 // TestIsOutputFileNamesNothingWhenPathIsBlank checks a blank output path names nothing
-// A blank path means the code goes to stdout, so no file gets overwritten
+// A blank path means the artifact goes outside the scanned root, so no scanned file gets overwritten
 //
 // TestIsOutputFileNamesNothingWhenPathIsBlank 检查输出路径为空时谁都不点名
-// 路径为空表示代码打到标准输出，没有任何文件会被覆写
+// 路径为空表示产物不落在被扫描的目录里，没有任何源文件会被覆写
 func TestIsOutputFileNamesNothingWhenPathIsBlank(t *testing.T) {
 	require.False(t, IsOutputFile("a.go", ""))
 	require.False(t, IsOutputFile("", "sure.gen.go"))
@@ -306,4 +323,19 @@ func TestCollectReceiverMethodsSkipsABrokenArtifact(t *testing.T) {
 
 	require.Len(t, tuples, 1)
 	require.Equal(t, sourcePath, tuples[0].Path)
+}
+
+// TestCollectMethodsOmitsTests keeps test methods out of production wrappings.
+// TestCollectMethodsOmitsTests 验证测试文件的方法不会进入正式包装代码。
+func TestCollectMethodsOmitsTests(t *testing.T) {
+	root := t.TempDir()
+	sourcePath := filepath.Join(root, "probe.go")
+	require.NoError(t, os.WriteFile(sourcePath, []byte("package probe\ntype Probe struct{}\nfunc (*Probe) Read() error { return nil }\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "probe_test.go"), []byte("package probe\nfunc (*Probe) TestMethod() error { return nil }\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "foreign_test.go"), []byte("package probe_test\ntype Probe struct{}\nfunc (*Probe) Foreign() error { return nil }\n"), 0o644))
+	tuples := CollectReceiverMethods(root, "Probe", "")
+	require.Len(t, tuples, 1)
+	require.Equal(t, sourcePath, tuples[0].Path)
+	require.Len(t, tuples[0].MethodList, 1)
+	require.Equal(t, "Read", tuples[0].MethodList[0].Name.Name)
 }

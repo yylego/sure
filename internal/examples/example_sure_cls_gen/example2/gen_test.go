@@ -1,3 +1,5 @@
+//go:build sure_generate || generate
+
 package example2
 
 import (
@@ -14,7 +16,7 @@ import (
 func TestGenerate(t *testing.T) {
 	cfg := &sure_cls_gen.ClassGenConfig{
 		ClassGenOptions: sure_cls_gen.NewClassGenOptions(runpath.PARENT.Path()).
-			WithErrorHandlerFuncName("done"),
+			WithHandlerFuncReference("done"),
 		PackageName: syntaxgo.CurrentPackageName(),
 		ImportOptions: syntaxgo_ast.NewPackageImportOptions().
 			AddPkgPath("github.com/yylego/done"),

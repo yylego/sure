@@ -5,22 +5,14 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/yylego/rese"
-	"github.com/yylego/runpath"
 	"github.com/yylego/sure"
+	"github.com/yylego/sure/internal/utils"
 )
-
-// TestMain is the test suite main function
-// Runs the test suite in sure_cls_gen package
-//
-// TestMain 是测试套件的主函数
-// 运行 sure_cls_gen 包中的测试套件
-func TestMain(m *testing.M) {
-	m.Run()
-}
 
 // Machine hands the codegen a type name to look up
 // Its methods live in the scanned source below instead of here, since the codegen
@@ -48,7 +40,7 @@ type Machine struct{}
 //
 // 两个导入都故意做成猜不出来的：timekit 是个没有任何包认领的别名，
 // yaml 待在以 .v3 结尾的路径下，路径与包名互相推不出来。生成器如果只抄这些签名、
-// 不带上导入块，抄来的类型就没有出处，后续无论谁来补都只能靠猜——本用例让猜变得不可能。
+// 不带上导入块，抄来的类型就没有出处，后续无论谁来补都只能靠猜——这个用例让猜变得不可能。
 //
 // strconv 这条用来验反方向：它属于导入块、却没进入任何签名，
 // 于是取走的那一份必须被剪掉，不能赖在产物里。
@@ -125,7 +117,7 @@ type Gadget struct{}
 // reaching it. The scan skips one file alone, the artifact about to get overwritten,
 // which leaves a class generated here open to a stub pass afterwards too.
 //
-// foreignSource 顶着 protoc-gen-go 之类写下的那行标记
+// foreignSource 顶着 protoc-gen-go 等工具写下的那行标记
 //
 // 这类代码恰恰是人们最想拿来做包装的，所以必须照常可扫。
 // 扫描只跳过一个文件——即将被覆写的那个产物——这也让这里生成出的类之后仍能再走一遍存根生成。
@@ -162,17 +154,9 @@ func TestGenerateScansForeignGeneratedCode(t *testing.T) {
 	require.Contains(t, generatedCode, "func (T *GadgetMust) Fetch() (res int)")
 }
 
-// RecvSample carries a method whose input is named T, exercising the wrapping
-// receiving name: a hardcoded `T` recv would collide with that input.
-//
-// RecvSample 带一个参数名为 T 的方法，用于检验包装方法的接收者命名：
-// 若接收者硬编码为 T，就会和该参数撞车。
+// RecvSample gives the recv-name check a type name to look up
+// RecvSample 给"接收者命名"用例一个可查的类型名
 type RecvSample struct{}
-
-// Convert has an input named T on purpose.
-//
-// Convert 故意带一个名为 T 的参数。
-func (a *RecvSample) Convert(T int) (int, error) { return T, nil }
 
 // TestClassReceiverAvoidsCollision guards that the generated wrapping method recv
 // avoids two clashes: it must not match an input name (RecvSample.Convert has an
@@ -183,33 +167,25 @@ func (a *RecvSample) Convert(T int) (int, error) { return T, nil }
 // （RecvSample.Convert 带一个名为 T 的参数，裸用 T 接收者会撞车），也不能等于字段名
 // （否则方法体出现 a.a）。接收者与二者都保持不同。
 func TestClassReceiverAvoidsCollision(t *testing.T) {
-	cfg := NewClassGenOptions(runpath.PARENT.Path()).
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "source.go"), []byte("package sure_cls_gen\ntype RecvSample struct{}\nfunc (a *RecvSample) Convert(T int) (int, error) { return T, nil }\n"), 0o644))
+	cfg := NewClassGenOptions(root).
 		WithNewClassNameParts("88").
 		WithNamingPatternType(STYLE_SUFFIX_CAMELCASE_TYPE).
 		WithReceiverVariableName("a")
 
-	code := GenerateClassWithErrorHandlingMode(cfg, RecvSample{}, sure.MUST)
+	code := generateClassCode(cfg, reflect.TypeFor[RecvSample](), utils.CollectReceiverMethods(root, "RecvSample", ""), sure.MUST)
 
 	require.NotContains(t, code, "func (T *", "the wrapping recv must not collide with the input named T")
 	require.NotContains(t, code, "func (a *", "the wrapping recv must diverge from the field name (avoid a.a)")
 	require.NotContains(t, code, "a.a.Convert", "the method text must not emit a.a")
 	require.Contains(t, code, "Convert(T int)", "the input must get forwarded just the same")
-	require.Contains(t, code, "sure.Must(", "the error must be asserted")
+	require.Contains(t, code, "sure.Skip(1).Must(", "the error must be asserted")
 }
 
-// ResSample carries a method whose input is named res, exercising the
-// synthesized-return-name avoidance: the anonymous int return is auto-named
-// "res" via GetSimpleResElements and would collide with that input.
-//
-// ResSample 带一个参数名为 res 的方法，用于检验合成返回值名的避让：
-// 匿名的 int 返回会被 GetSimpleResElements 自动命名为 "res"，与该形参撞车。
+// ResSample gives the result-name check a type name to look up
+// ResSample 给"返回值命名"用例一个可查的类型名
 type ResSample struct{}
-
-// Get has an input named res on purpose; its anonymous int return would also
-// be named res without collision avoidance.
-//
-// Get 故意带一个名为 res 的参数；若不做避让，匿名的 int 返回也会被命名为 res。
-func (a *ResSample) Get(res string) (int, error) { return 0, nil }
 
 // TestClassResultNameAvoidsParamCollision guards that a synthesized return-value
 // name does not clash with an input name. Without the guard, ResSample.Get
@@ -221,28 +197,23 @@ func (a *ResSample) Get(res string) (int, error) { return 0, nil }
 // 若无此保护，ResSample.Get 会生成 `func (T *X) Get(res string) (res int){ res, err1 := T.a.Get(res) ... }`
 // —— 具名返回 res 与形参 res 重复声明（且 := 撞车），编译不过。与 sure_pkg_gen 已有的保护一致。
 func TestClassResultNameAvoidsParamCollision(t *testing.T) {
-	cfg := NewClassGenOptions(runpath.PARENT.Path()).
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "source.go"), []byte("package sure_cls_gen\ntype ResSample struct{}\nfunc (a *ResSample) Get(res string) (int, error) { return 0, nil }\n"), 0o644))
+	cfg := NewClassGenOptions(root).
 		WithNewClassNameParts("88").
 		WithNamingPatternType(STYLE_SUFFIX_CAMELCASE_TYPE)
 
-	code := GenerateClassWithErrorHandlingMode(cfg, ResSample{}, sure.MUST)
+	code := generateClassCode(cfg, reflect.TypeFor[ResSample](), utils.CollectReceiverMethods(root, "ResSample", ""), sure.MUST)
 
 	require.Contains(t, code, "Get(res string)", "the input must get preserved")
 	require.NotContains(t, code, "(res int)", "the synthesized return must not reuse the input name res")
 	require.Contains(t, code, "res0", "the colliding return name must be renamed")
-	require.Contains(t, code, "sure.Must(", "the error must get asserted just the same")
+	require.Contains(t, code, "sure.Skip(1).Must(", "the error must get asserted just the same")
 }
 
-// BlankSample carries a method with a blank recv, exercising recv-name
-// detection: "_" must not be taken as the wrapping's field name.
-//
-// BlankSample 带一个空白接收者的方法，用于检验接收者名探测："_" 不能被当成包装类的字段名。
+// BlankSample gives the blank-recv check a type name to look up
+// BlankSample 给"空白接收者"用例一个可查的类型名
 type BlankSample struct{}
-
-// Do uses a blank recv on purpose.
-//
-// Do 故意使用空白接收者。
-func (_ *BlankSample) Do(x int) (int, error) { return x, nil } //nolint:staticcheck // keep blank recv token in source so the test can scan it
 
 // TestClassBlankReceiverFallsBackToT guards that a blank recv "_" on the
 // wrapped type does not leak into the generated struct field and entrance.
@@ -254,16 +225,18 @@ func (_ *BlankSample) Do(x int) (int, error) { return x, nil } //nolint:staticch
 // 若无此保护，字段名会变成 "_"，生成 `struct{ _ *BlankSample }`、`&X{_:_}`（把 _ 当值）、`T._`——全都编译不过。
 // 名字必须回退到 "T"。
 func TestClassBlankReceiverFallsBackToT(t *testing.T) {
-	cfg := NewClassGenOptions(runpath.PARENT.Path()).
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, "source.go"), []byte("package sure_cls_gen\ntype BlankSample struct{}\nfunc (_ *BlankSample) Do(x int) (int, error) { return x, nil }\n"), 0o644))
+	cfg := NewClassGenOptions(root).
 		WithNewClassNameParts("88").
 		WithNamingPatternType(STYLE_SUFFIX_CAMELCASE_TYPE)
 
-	code := GenerateClassWithErrorHandlingMode(cfg, BlankSample{}, sure.MUST)
+	code := generateClassCode(cfg, reflect.TypeFor[BlankSample](), utils.CollectReceiverMethods(root, "BlankSample", ""), sure.MUST)
 
 	require.NotContains(t, code, "_ *BlankSample", "a blank recv must not become the struct field")
 	require.NotContains(t, code, "{_:_}", "must not emit &X{_:_}")
 	require.Contains(t, code, "T *BlankSample", "the recv variable name should drop back to T")
-	require.Contains(t, code, "sure.Must(", "the error must be asserted")
+	require.Contains(t, code, "sure.Skip(1).Must(", "the error must be asserted")
 }
 
 // BlankBox gives the blank-name check a type name to look up
@@ -271,10 +244,10 @@ func TestClassBlankReceiverFallsBackToT(t *testing.T) {
 type BlankBox struct{}
 
 // TestClassBlankNames guards that a blank "_" input and a blank result each get a name in the wrapping method
-// The wrapping reads each result back and passes each input on, and `return _` / `sure.Must(_)` / `T.b.F(_)` cannot compile
+// The wrapping reads each result back and passes each input on, and `return _` / `sure.Skip(1).Must(_)` / `T.b.F(_)` cannot compile
 //
 // TestClassBlankNames 守护叫 "_" 的参数和返回值在包装方法里都有名字
-// 包装要读回每个返回值、传下每个参数，而 `return _` / `sure.Must(_)` / `T.b.F(_)` 编译不过
+// 包装要读回每个返回值、传下每个参数，而 `return _` / `sure.Skip(1).Must(_)` / `T.b.F(_)` 编译不过
 func TestClassBlankNames(t *testing.T) {
 	sourceRoot := t.TempDir()
 	src := `package tempsource
@@ -289,15 +262,45 @@ func (b *BlankBox) Take(_ int, s string) error { return nil }
 `
 	require.NoError(t, os.WriteFile(filepath.Join(sourceRoot, "tempsource.go"), []byte(src), 0644))
 
-	code := GenerateClassWithErrorHandlingMode(NewClassGenOptions(sourceRoot), BlankBox{}, sure.MUST)
+	code := generateClassCode(NewClassGenOptions(sourceRoot), reflect.TypeFor[BlankBox](), utils.CollectReceiverMethods(sourceRoot, "BlankBox", ""), sure.MUST)
 	t.Log("\n" + code)
 
 	require.Contains(t, code, "Count()(res int)")
 	require.Contains(t, code, "return res")
-	require.Contains(t, code, "n, err:=T.b.Check()")
-	require.Contains(t, code, "sure.Must(err)")
-	require.Contains(t, code, "Take(arg0 int, s string)")
-	require.Contains(t, code, "T.b.Take(arg0, s)")
+	require.Contains(t, code, "n, err1:=T.b.Check()")
+	require.Contains(t, code, "sure.Skip(1).Must(err1)")
+	require.Contains(t, code, "Take(arg int, s string)")
+	require.Contains(t, code, "T.b.Take(arg, s)")
+}
+
+// ShadeBox gives the shadowing check a type name to look up
+// ShadeBox 给"遮住包名"用例一个可查的类型名
+type ShadeBox struct{}
+
+// TestClassNamesLeaveHandlerPackageVisible guards that an input and a result named the same as the error handling package get a new name
+// The method text calls sure.Skip(1).Must(err), and an input named sure would hide that package
+//
+// TestClassNamesLeaveHandlerPackageVisible 守护与错误处理包同名的参数和返回值会另起名字
+// 方法体要调用 sure.Skip(1).Must(err)，叫 sure 的参数会把这个包遮住
+func TestClassNamesLeaveHandlerPackageVisible(t *testing.T) {
+	sourceRoot := t.TempDir()
+	src := `package tempsource
+
+type ShadeBox struct{}
+
+func (b *ShadeBox) Save(sure bool) error { return nil }
+
+func (b *ShadeBox) Load() (sure bool, err error) { return true, nil }
+`
+	require.NoError(t, os.WriteFile(filepath.Join(sourceRoot, "tempsource.go"), []byte(src), 0644))
+
+	code := generateClassCode(NewClassGenOptions(sourceRoot), reflect.TypeFor[ShadeBox](), utils.CollectReceiverMethods(sourceRoot, "ShadeBox", ""), sure.MUST)
+	t.Log("\n" + code)
+
+	require.Contains(t, code, "Save(sure0 bool)")
+	require.Contains(t, code, "T.b.Save(sure0)")
+	require.Contains(t, code, "Load()(sure0 bool)")
+	require.Contains(t, code, "return sure0")
 }
 
 // Widget gives the regeneration checks a type name to look up
@@ -322,7 +325,7 @@ func (w *Widget) Fetch() (int, error) {
 //
 // generateWidgetClasses 把产物写在源码旁边，并把产物路径返回
 //
-// 产物就该落在源码目录里，因为 sure_cls_gen 本来就是这个形状：包装类必须与被包装类型同包
+// 产物就该落在源码目录里，因为 sure_cls_gen 原本就是这个形状：包装类必须与被包装类型同包
 // 这也让产物落进下一轮扫描的射程，而这正是本组用例要查的地方
 func generateWidgetClasses(t *testing.T, sourceRoot string, modes ...sure.ErrorHandlingMode) string {
 	t.Helper()
@@ -335,20 +338,37 @@ func generateWidgetClasses(t *testing.T, sourceRoot string, modes ...sure.ErrorH
 	return outputPath
 }
 
-// TestGenerateClassCodeWithErrorHandling checks each mode gets a class of its own, Must and Soft as the default
-// TestGenerateClassCodeWithErrorHandling 检查每种模式各生成一个类，默认是 Must 和 Soft
-func TestGenerateClassCodeWithErrorHandling(t *testing.T) {
+// TestGenerateClasses checks each mode gets a class of its own, Must and Soft as the default
+// TestGenerateClasses 检查每种模式各生成一个类，默认是 Must 和 Soft
+func TestGenerateClasses(t *testing.T) {
 	sourceRoot := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(sourceRoot, "tempsource.go"), []byte(widgetSource), 0644))
 
-	code := GenerateClassCodeWithErrorHandling(NewClassGenOptions(sourceRoot), Widget{})
-	t.Log("\n" + code)
+	generatedCode := string(rese.V1(os.ReadFile(generateWidgetClasses(t, sourceRoot))))
+	t.Log("\n" + generatedCode)
 
-	// The code comes back ahead of gofmt, hence no space between the two groups
-	// 这里拿到的是还没经过 gofmt 的代码，所以两组括号之间没有空格
-	require.Contains(t, code, "func (T *WidgetMust) Fetch()(res int)")
-	require.Contains(t, code, "func (T *WidgetSoft) Fetch()(res int)")
-	require.NotContains(t, code, "WidgetOmit")
+	require.Contains(t, generatedCode, "func (T *WidgetMust) Fetch() (res int)")
+	require.Contains(t, generatedCode, "func (T *WidgetSoft) Fetch() (res int)")
+	require.NotContains(t, generatedCode, "WidgetOmit")
+}
+
+// TestGenerateClassesWithNewClassName checks a stated class name with one mode, and that the address of an object works as the input too
+// TestGenerateClassesWithNewClassName 检查直接指定类名并写明一种模式的用法，这里传的是指针
+func TestGenerateClassesWithNewClassName(t *testing.T) {
+	sourceRoot := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(sourceRoot, "tempsource.go"), []byte(widgetSource), 0644))
+
+	outputPath := filepath.Join(sourceRoot, "sure.gen.go")
+	GenerateClasses(&ClassGenConfig{
+		ClassGenOptions: NewClassGenOptions(sourceRoot).WithNewClassName("StrictWidget").MoreErrorHandlingModes(sure.MUST),
+		PackageName:     "tempsource",
+		OutputPath:      outputPath,
+	}, &Widget{})
+
+	generatedCode := string(rese.V1(os.ReadFile(outputPath)))
+	t.Log("\n" + generatedCode)
+	require.Contains(t, generatedCode, "func (w *Widget) Must() *StrictWidget")
+	require.Contains(t, generatedCode, "func (T *StrictWidget) Fetch() (res int)")
 }
 
 // TestRegenerateNarrowedModesWritesNoStaleEntrance checks a run that states less modes than the run before it leaves nothing behind pointing at a class it stopped writing
@@ -394,7 +414,7 @@ func TestRegenerateNarrowedModesWritesNoStaleEntrance(t *testing.T) {
 //
 // 这正是 sure.DirectiveSkipGenerate 要解开的僵局，而光有构建约束解不开
 // 约束挡住的是编译器，生成器却是照文件系统读源目录的，那里没有构建标签这回事
-// 解析带断言，于是"本该写出替换版本"的那一趟先崩在写之前，剩下的唯一出路就是手工去改一个写着"请勿编辑"的文件
+// 解析带断言，于是"原本要写出替换版本"的那一趟先崩在写之前，剩下的唯一出路就是手工去改一个写着"请勿编辑"的文件
 func TestRegenerateReplacesABrokenArtifact(t *testing.T) {
 	sourceRoot := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(sourceRoot, "tempsource.go"), []byte(widgetSource), 0644))

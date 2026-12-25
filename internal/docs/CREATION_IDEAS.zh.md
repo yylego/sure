@@ -71,7 +71,7 @@ func (j *Json) MustInt(args ...int) int {
 
 我当时看了很久才理解这里面 `must` 的意思，那些作者甚至把默认值做成可选的，看来这里的 `must` 跟我理解的不同。
 
-而真正需要在出现问题时直接告警的，那些开发者用的是 Require 函数，我滴神啊，看来英文不好的人是连 must 是啥意思都不懂，也是够悲催的。
+而真正需要在出现问题时直接告警的，那些开发者用的是 Require 函数。可见同一个 `must`，在不同的包里意思并不一样。
 
 在这个项目中，`must` 的意思是，你必须做成某件事得到结果，否则就要接受惩罚（`panic`），而相反的理解是，不管遇到什么挑战都要给结果，假如得不到结果就返回给你的默认值，相反的关注点是必然得到结果。
 
@@ -81,8 +81,8 @@ func (j *Json) MustInt(args ...int) int {
 
 ```
 func (T *SimpleMust) Strings(key string) (res []string) {
-	res, err1 := T.T.Strings(key)
-	sure.Must(err1)
+	res, err := T.sim.Strings(key)
+	sure.Skip(1).Must(err)
 	return res
 }
 ```
@@ -106,16 +106,16 @@ tags := sim.Must().Strings("tags")
 示例用法：
 
 ```
-defer func() { //这是关闭 db *gorm.DB 时的操作，假设时在测试用例里，起了个临时DB，结束时就可以这样关闭它
+defer func() { //这是关闭 db *gorm.DB 时的操作，假设是在测试用例里，起了个临时DB，结束时就可以这样关闭它
     done.Done(done.VCE(db.DB()).Nice().Close())
 }()
 ```
 
-这段代码就变得更加混乱了。
+这段代码因此变得更加混乱。
 
 ## 最终效果
 
-其实，使用场景时很少的，而且在外部重新生成代码赋能的方法在 90% 的场景下都是不如 `github.com/yylego/done` 的，而剩下 10% 的场景直接用 `if err != nil { panic(err) }` 就行。
+其实，使用场景是很少的，而且在外部重新生成代码赋能的方法在 90% 的场景下都是不如 `github.com/yylego/done` 的，而剩下 10% 的场景直接用 `if err != nil { panic(err) }` 就行。
 
 当然假如特别想用也可以用用，毕竟重要时刻能省三行代码也不错。
 

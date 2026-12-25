@@ -20,6 +20,8 @@ import (
 
 	"github.com/yylego/done"
 	"github.com/yylego/formatgo"
+	"github.com/yylego/must"
+	"github.com/yylego/printgo"
 	"github.com/yylego/rese"
 	"github.com/yylego/sure"
 	"github.com/yylego/sure/internal/utils"
@@ -65,6 +67,12 @@ func GenerateSurePackage(
 // 扫描源根目录并创建带有异常处理的包装函数
 // 将生成的包写入配置的输出路径
 func GenerateSurePackageFiles(cfg *SurePackageGenConfig) {
+	must.Nice(cfg.SourceRoot)
+	must.Nice(cfg.ErrorHandlingMode)
+	must.Nice(cfg.SourcePackagePath)
+	must.Nice(cfg.ErrorHandlingPkgPath)
+	must.Nice(cfg.HandlerFuncReference)
+	must.Nice(cfg.OutputRoot)
 	zaplog.LOG.Debug("Starting package generation from source root", zap.String("root", cfg.SourceRoot))
 
 	// 位置追踪：若上游入口已捕获则沿用，否则在此直连入口处捕获（skip=1 指向直接调用方）。
@@ -78,44 +86,35 @@ func GenerateSurePackageFiles(cfg *SurePackageGenConfig) {
 	// one gets built would leave the preceding files on disk once a following one
 	// gets stopped, so the package on disk ends up half written
 	// 先全部生成、全部校验，再统一写盘。逐个文件边生成边写的话，
-	// 后面某个文件被拦住时，前面的已经落在磁盘上了，留下一个写了一半的包
+	// 后面某个文件被拦住时，前面的已经落在磁盘上，留下一个写了一半的包
 	type generatedFile struct {
 		path string
 		code string
 	}
 	var generatedFiles []generatedFile
 
-	for _, item := range done.VAE(os.ReadDir(cfg.SourceRoot)).Done() {
-		// A DIR name can end in .go too, and reading it as a file stops the run
-		// 目录名也可能以 .go 结尾，把它当文件读会让流程崩掉
-		if item.IsDir() {
-			continue
-		}
-		name := item.Name()
-		if filepath.Ext(name) != ".go" {
-			continue
-		}
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		absPath := filepath.Join(cfg.SourceRoot, name)
+	// The output goes into a package beneath a distinct root, so the scan has no artifact to leave out
+	// 产物写进另一个目录下的包，所以扫描时没有要排除的产物
+	for _, absPath := range utils.ListSourceFiles(cfg.SourceRoot, "") {
 		zaplog.LOG.Debug("Reading source file to extract functions", zap.String("path", absPath))
 
-		sureFunctionCodes := GenerateSureFunctions(cfg, absPath)
+		sureFunctionCodes := generateFunctionCodes(cfg, absPath)
 
 		if len(sureFunctionCodes) > 0 {
 			shortErrorHandlingMode := strings.ToLower(string(cfg.ErrorHandlingMode))
 
-			oldPackageName := syntaxgo.GetPkgName(absPath)
+			oldPackageName := rese.C1(syntaxgo.GetPkgName(absPath))
 
 			newPackageName := zerotern.VV(cfg.NewPkgName, oldPackageName+"_"+shortErrorHandlingMode)
 
-			zaplog.LOG.Debug("Generating package with exception handling",
+			zaplog.LOG.Debug(
+				"Generating package with exception handling",
 				zap.String("package", newPackageName),
 				zap.String("mode", shortErrorHandlingMode),
-				zap.Int("functions", len(sureFunctionCodes)))
+				zap.Int("functions", len(sureFunctionCodes)),
+			)
 
-			ptx := utils.NewPTX()
+			ptx := printgo.NewPTX()
 			ptx.Println("// Code generated using sure/sure_pkg_gen. DO NOT EDIT.")
 			ptx.Println("// This file was auto generated via github.com/yylego/sure")
 			// Blank unless calling code asked to have one, since a standalone package cannot lock. See the field on SurePackageGenConfig
@@ -129,17 +128,20 @@ func GenerateSurePackageFiles(cfg *SurePackageGenConfig) {
 			ptx.Println("// ========== SURE:DO-NOT-EDIT-SECTION:END ==========")
 			ptx.Println()
 			ptx.Println("package" + " " + newPackageName)
-			ptx.Println("import(")
-			ptx.Println(strconv.Quote(cfg.SourcePackagePath))
-			ptx.Println(strconv.Quote(cfg.ErrorHandlingPkgPath))
-			ptx.Println(")")
+			sourceImports := utils.CollectPathImports(absPath)
+			packageReference := sourceImports.PickPackageReference(oldPackageName, utils.RootName(cfg.HandlerFuncReference))
+			ptx.Println(utils.SourceImports{
+				utils.NewPackageImport(cfg.SourcePackagePath, oldPackageName, packageReference),
+				utils.SourceImport{
+					Path: cfg.ErrorHandlingPkgPath,
+				},
+			}.FormatImportBlock())
 			// Take the source file's imports: signatures get transcribed as text,
 			// so a type inside (such as plumbing.Hash) needs a stated origin, else
 			// downstream code has to guess. This block sits beside the one above,
 			// and goimports prunes anything unused
-			// 取走源文件的导入：签名是当文本抄走的，抄来的类型（如 plumbing.Hash）得留着出处，
+			// 取走源文件的导入声明：签名是当文本抄走的，抄来的类型（如 plumbing.Hash）得留着出处，
 			// 否则下游只能靠猜。这一段与上面那段并存，用不上的由 goimports 剪掉
-			sourceImports := utils.CollectPathImports(absPath)
 			if importBlock := sourceImports.FormatImportBlock(); importBlock != "" {
 				ptx.Println(importBlock)
 			}
@@ -147,7 +149,7 @@ func GenerateSurePackageFiles(cfg *SurePackageGenConfig) {
 
 			// 用 TrimSuffix 精确去掉 .go 扩展名再拼接，避免 strings.Replace 命中文件名中间
 			// 的 ".go"（如 go.go）而替错位置。
-			newName := strings.TrimSuffix(name, ".go") + "_" + shortErrorHandlingMode + ".go"
+			newName := strings.TrimSuffix(filepath.Base(absPath), ".go") + "_" + shortErrorHandlingMode + ".go"
 			newPath := filepath.Join(cfg.OutputRoot, newPackageName, newName)
 
 			// 断言格式化成功：语法/格式层面若出错会响亮报错，而不是静默写出破损文件。
@@ -156,13 +158,23 @@ func GenerateSurePackageFiles(cfg *SurePackageGenConfig) {
 
 			// An import in the output with no source file and no statement from
 			// this codegen behind it has to be guesswork, so stop and write nothing
-			// 成品里若冒出既非源文件、也非本生成器写明的导入，那只能是猜出来的，就此打住不写盘
+			// 成品里若冒出既非源文件、也非本生成器写明的导入声明，那只能是猜出来的，就此打住不写盘
 			utils.MustKnownImports([]byte(newCode), slices.Concat(
 				sourceImports.Paths(),
-				[]string{cfg.SourcePackagePath, cfg.ErrorHandlingPkgPath}))
+				[]string{cfg.SourcePackagePath, cfg.ErrorHandlingPkgPath},
+			))
 
-			generatedFiles = append(generatedFiles, generatedFile{path: newPath, code: newCode})
+			generatedFiles = append(generatedFiles, generatedFile{
+				path: newPath,
+				code: newCode,
+			})
 		}
+	}
+
+	if len(generatedFiles) == 0 {
+		// Asking to wrap a package with nothing to wrap is almost sure a mistake, such as a wrong source root, so speak up
+		// 要包装的包里没有可包装的函数，几乎肯定是哪里出错，比如源目录写错，出声说明
+		zaplog.LOG.Warn("No exported functions to wrap in the source root", zap.String("root", cfg.SourceRoot))
 	}
 
 	// Each one passed the check, so writing them out is safe
@@ -173,25 +185,31 @@ func GenerateSurePackageFiles(cfg *SurePackageGenConfig) {
 	}
 }
 
-// GenerateSureFunctions extracts functions from source file and wraps them
+// generateFunctionCodes extracts functions from source file and wraps them
 // Parses AST to find exported functions and generates assertion-wrapped versions
+// Skips, with a warning, each function whose signature mentions an unexported type, since the generated package cannot write that signature
 // Returns slice of generated function code strings
 //
-// GenerateSureFunctions 从源文件提取函数并包装它们
+// generateFunctionCodes 从源文件提取函数并包装它们
 // 解析 AST 以查找导出的函数并生成带断言包装的版本
+// 签名里提到未导出类型的函数会跳过并告警，因为生成的包写不出那样的签名
 // 返回生成的函数代码字符串切片
-func GenerateSureFunctions(cfg *SurePackageGenConfig, absPath string) []string {
+func generateFunctionCodes(cfg *SurePackageGenConfig, absPath string) []string {
 	sourceCode := done.VAE(os.ReadFile(absPath)).Done()
 	astBundle := rese.P1(syntaxgo_ast.NewAstBundleV1(sourceCode))
 
 	packageName := astBundle.GetPackageName()
 	astFile, _ := astBundle.GetBundle()
 
+	packageReference := utils.CollectFileImports(astFile).PickPackageReference(packageName, utils.RootName(cfg.HandlerFuncReference))
+
 	astFunctions := syntaxgo_search.ExtractFunctions(astFile)
-	zaplog.LOG.Debug("Extracting functions from source",
+	zaplog.LOG.Debug(
+		"Extracting functions from source",
 		zap.String("package", packageName),
 		zap.String("path", absPath),
-		zap.Int("count", len(astFunctions)))
+		zap.Int("count", len(astFunctions)),
+	)
 
 	var functionCodes []string
 	for _, astFunc := range astFunctions {
@@ -201,13 +219,26 @@ func GenerateSureFunctions(cfg *SurePackageGenConfig, absPath string) []string {
 		if !token.IsExported(astFunc.Name.Name) { // exported functions alone // 仅处理导出函数
 			continue
 		}
+		if names := utils.CollectUnexportedNames(astFunc.Type); len(names) > 0 {
+			zaplog.LOG.Warn("Skipping a function whose signature mentions unexported names", zap.String("function", astFunc.Name.Name), zap.Strings("names", names))
+			continue
+		}
 		results := parseFunctionReturnFields(sourceCode, astFunc)
-		functionCode := makeFunctionCode(sourceCode, packageName, astFunc, results, cfg.ErrorHandlingMode, cfg.HandlerFuncReference)
+		functionCode := makeFunctionCode(
+			sourceCode,
+			packageReference,
+			astFunc,
+			results,
+			cfg.ErrorHandlingMode,
+			cfg.HandlerFuncReference,
+		)
 		functionCodes = append(functionCodes, functionCode)
 	}
-	zaplog.LOG.Debug("Generated wrapping functions",
+	zaplog.LOG.Debug(
+		"Generated wrapping functions",
 		zap.String("path", absPath),
-		zap.Int("generated", len(functionCodes)))
+		zap.Int("generated", len(functionCodes)),
+	)
 	return functionCodes
 }
 
@@ -231,8 +262,7 @@ func makeFunctionCode(
 	var newFunctionCode strings.Builder
 	newFunctionCode.WriteString("func " + astFunc.Name.Name)
 	if astFunc.Type.TypeParams != nil {
-		// 类型参数列表：约束若引用源包的导出类型（如 [T Numeric]）也要加包前缀，
-		// 不能像旧写法那样整段原样拷贝，否则生成包里 Numeric 未定义。
+		// 类型参数列表：约束若引用源包的导出类型（如 [T Numeric]）也要加包前缀，否则生成包里 Numeric 未定义。
 		var typeParamTexts []string
 		for _, field := range astFunc.Type.TypeParams.List {
 			names := make([]string, 0, len(field.Names))
@@ -245,61 +275,49 @@ func makeFunctionCode(
 		newFunctionCode.WriteString("[" + strings.Join(typeParamTexts, ",") + "]")
 	}
 
-	// 收集会出现在包装签名里的形参名，供后面给合成名（arg/res/err）避让，防止 := 撞车。
-	reservedNames := map[string]bool{}
-	if astFunc.Type.Params != nil {
-		for _, param := range astFunc.Type.Params.List {
-			for _, name := range param.Names {
-				reservedNames[name.Name] = true
-			}
-		}
+	// 包装代码要引用源包和错误处理包，所以参数和返回值都不能遮住这两个名字。
+	takenNames := map[string]bool{
+		packageName:                              true,
+		utils.RootName(sureHandlerFuncReference): true,
 	}
 
-	newFunctionCode.WriteString("(")
+	var sourceNames []string
+	for _, param := range astFunc.Type.Params.List {
+		if len(param.Names) == 0 {
+			sourceNames = append(sourceNames, "")
+		}
+		for _, name := range param.Names {
+			sourceNames = append(sourceNames, name.Name)
+		}
+	}
+	restNames := utils.SettleNames(sourceNames, takenNames)
+
+	var args []string
 	var argumentNames []string
-	if astFunc.Type.Params != nil && len(astFunc.Type.Params.List) > 0 {
-		var args []string
-		for _, param := range astFunc.Type.Params.List {
-			argType := syntaxgo_astnorm.ResolveQualifiedType(param.Type, packageName, genericTypeParams, sourceCode)
+	for _, param := range astFunc.Type.Params.List {
+		argType := syntaxgo_astnorm.ResolveQualifiedType(param.Type, packageName, genericTypeParams, sourceCode)
 
-			// 可变参数：签名侧类型已是 "...T"（argType），调用侧要展开成 name...
-			_, variadic := param.Type.(*ast.Ellipsis)
+		// 可变参数：签名侧类型已是 "...T"（argType），调用侧要展开成 name...
+		_, variadic := param.Type.(*ast.Ellipsis)
 
-			if len(param.Names) == 0 {
-				argName := utils.UniqueName("arg"+strconv.Itoa(len(args)), reservedNames)
-				reservedNames[argName] = true
+		// An unnamed param takes one name, and a group such as "a, b int" takes one each
+		// 没写名字的参数占一个名字，"a, b int" 这样的一组有几个占几个
+		count := max(len(param.Names), 1)
+		sigNames := restNames[:count]
+		restNames = restNames[count:]
 
-				args = append(args, argName+" "+argType)
-				argumentNames = append(argumentNames, invokeArgName(argName, variadic))
-			} else {
-				sigNames := make([]string, 0, len(param.Names))
-
-				for _, name := range param.Names {
-					// The wrapping passes each input on, and a blank name "_" cannot get read back, so it gets a name of its own
-					// 包装要把每个参数传下去，而空白名 "_" 读不回来，所以给它起个名字
-					argName := name.Name
-					if argName == "_" {
-						argName = utils.UniqueName("arg"+strconv.Itoa(len(argumentNames)), reservedNames)
-						reservedNames[argName] = true
-					}
-					sigNames = append(sigNames, argName)
-					argumentNames = append(argumentNames, invokeArgName(argName, variadic))
-				}
-
-				args = append(args, strings.Join(sigNames, ",")+" "+argType)
-			}
+		args = append(args, strings.Join(sigNames, ",")+" "+argType)
+		for _, argName := range sigNames {
+			argumentNames = append(argumentNames, invokeArgName(argName, variadic))
 		}
-		newFunctionCode.WriteString(strings.Join(args, ","))
 	}
-	newFunctionCode.WriteString(")")
+	newFunctionCode.WriteString("(" + strings.Join(args, ",") + ")")
 
-	// 给合成的返回值名（err/res0…）避让形参名：源码 func F(err int) error 若直接
+	// 返回值名（含合成的 err/res0…）避让已占用的名字：源码 func F(err int) error 若直接
 	// 生成 err:=F(err)，会因 := 左侧无新变量而编译失败。仅重命名撞车项，不影响常规输出。
 	for _, res := range results {
-		if reservedNames[res.Name] {
-			res.Name = utils.UniqueName(res.Name, reservedNames)
-		}
-		reservedNames[res.Name] = true
+		res.Name = utils.UniqueName(res.Name, takenNames)
+		takenNames[res.Name] = true
 	}
 
 	var anonymousReturn = false
@@ -361,7 +379,7 @@ func makeFunctionCode(
 	if len(results) > 0 {
 		for _, x := range results {
 			if x.Type == "error" {
-				newFunctionCode.WriteString(sureHandlerFuncReference + "." + string(errorHandlingMode) + "(" + x.Name + ")" + "\n")
+				newFunctionCode.WriteString(utils.FormatModeStatement(sureHandlerFuncReference, errorHandlingMode, x.Name) + "\n")
 			}
 		}
 	}
@@ -401,7 +419,7 @@ func invokeArgName(name string, variadic bool) string {
 type resultType struct {
 	Name        string   // Return value name // 返回值名称
 	Type        string   // Return value type text // 返回值类型文本
-	TypeNode    ast.Expr `json:"-"` // Return value type node (skipped in JSON: ast nodes can hold cyclic objects) // 返回值类型节点（JSON 跳过：ast 节点可能含循环的 object）
+	TypeNode    ast.Expr // Return value type node // 返回值类型节点
 	IsAnonymous bool     // True when return value is anonymous // 当返回值为匿名时为真
 }
 

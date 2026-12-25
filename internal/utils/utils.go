@@ -1,97 +1,61 @@
-// Package utils provides internal utilities supporting code generation and validation
-// Offers JSON formatting, file operations, and calling position tracing
-// Supports code generation workflows with validation and exception handling
-// Contains support functions used across different generation packages
+// Package utils holds the shared parts of the sure code generators
+// Scans source files, carries imports across, names inputs, and writes files
 //
-// Package utils 提供支持代码生成和验证的内部工具函数
-// 提供 JSON 格式化、文件操作和调用位置追踪
-// 支持带有验证和异常处理的代码生成工作流
-// 包含跨不同生成包使用的辅助函数
+// Package utils 存放 sure 各代码生成器共用的部分
+// 扫描源文件、搬运导入声明、给参数取名、写出文件
 package utils
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"strings"
 
-	"github.com/pkg/errors"
 	"github.com/yylego/done"
 	"github.com/yylego/erero"
+	"github.com/yylego/rese"
 )
 
-// NeatBytes converts value to formatted JSON bytes
-// Returns indented JSON with tabs to make it readable
-// Returns exception if marshaling fails
+// MustRoot validates that path exists and is a DIR
+// Panics when path does not exist, and when it is not a DIR
 //
-// NeatBytes 将值转换为格式化的 JSON 字节
-// 返回带缩进的 JSON 提高可读性
-// 如果编组失败则返回异常
-func NeatBytes(v any) ([]byte, error) {
-	data, err := json.MarshalIndent(v, "", "\t")
-	if err != nil {
-		return nil, errors.WithMessage(err, "wrong")
-	}
-	return data, nil
-}
-
-// MustRoot validates that path exists and is a root
-// Panics when path does not exist and is not a root
-// Used to ensure source roots are valid before operations
-//
-// MustRoot 验证路径存在且是根目录
-// 当路径不存在或不是根目录时 panic
-// 用于在操作前确保源根路径有效
+// MustRoot 验证路径存在且是目录
+// 当路径不存在或不是目录时 panic
 func MustRoot(root string) {
-	done.VBE(IsRootExist(root)).TRUE()
+	if !rese.V1(os.Stat(root)).IsDir() {
+		panic(erero.Errorf("%s is not a DIR", root))
+	}
 }
 
 // MustFile validates that path exists and is a file
-// Panics when path does not exist and is not a file
+// Panics when path does not exist, and when it is a DIR
 // Used to ensure target files exist before writing
 //
 // MustFile 验证路径存在且是文件
-// 当路径不存在或不是文件时 panic
+// 当路径不存在或是目录时 panic
 // 用于在写入前确保目标文件存在
 func MustFile(path string) {
-	done.VBE(IsFileExist(path)).TRUE()
+	if rese.V1(os.Stat(path)).IsDir() {
+		panic(erero.Errorf("%s is a DIR, not a file", path))
+	}
 }
 
-// IsRootExist checks if path exists and is a root
-// Returns true when path is an existing root
-// Returns false with nil error when path does not exist
+// MustPlainTypeName returns the name of a type the codegens can wrap
+// Panics on an unnamed type, and on a generic one such as Box[int], since the wrappings have no type parameters
 //
-// IsRootExist 检查路径是否存在且是根目录
-// 当路径是现有根目录时返回 true
-// 当路径不存在时返回 false 和 nil 错误
-func IsRootExist(path string) (bool, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return false, nil // Path does not exist // 路径不存在
-		}
-		return false, erero.Wro(err) // Remaining errors // 其他错误
+// MustPlainTypeName 返回生成器能包装的类型的名字
+// 遇到没有名字的类型会 panic，遇到 Box[int] 这样的泛型类型也会，因为生成的包装不带类型参数
+func MustPlainTypeName(objectType reflect.Type) string {
+	name := objectType.Name()
+	if name == "" {
+		panic(erero.Errorf("cannot wrap %s: the type has no name", objectType))
 	}
-	return info.IsDir(), nil
-}
-
-// IsFileExist checks if path exists and is a file
-// Returns true when path is an existing file
-// Returns false with nil error when path does not exist
-//
-// IsFileExist 检查路径是否存在且是文件
-// 当路径是现有文件时返回 true
-// 当路径不存在时返回 false 和 nil 错误
-func IsFileExist(path string) (bool, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return false, nil // Path does not exist // 路径不存在
-		}
-		return false, erero.Wro(err) // Remaining errors // 其他错误
+	if strings.Contains(name, "[") {
+		panic(erero.Errorf("cannot wrap %s: generic types are not supported", objectType))
 	}
-	return !info.IsDir(), nil
+	return name
 }
 
 // MustWriteIntoPath creates parent paths and writes content to file

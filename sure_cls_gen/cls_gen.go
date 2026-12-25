@@ -17,15 +17,16 @@ import (
 	"time"
 
 	"github.com/yylego/done"
+	"github.com/yylego/erero"
 	"github.com/yylego/formatgo"
 	"github.com/yylego/must"
+	"github.com/yylego/printgo"
 	"github.com/yylego/sure"
 	"github.com/yylego/sure/internal/utils"
 	"github.com/yylego/syntaxgo/syntaxgo_ast"
 	"github.com/yylego/syntaxgo/syntaxgo_astnode"
 	"github.com/yylego/syntaxgo/syntaxgo_astnorm"
 	"github.com/yylego/syntaxgo/syntaxgo_reflect"
-	"github.com/yylego/tern"
 	"github.com/yylego/tern/zerotern"
 	"github.com/yylego/zaplog"
 	"go.uber.org/zap"
@@ -53,43 +54,34 @@ type ClassGenConfig struct {
 // 根据配置设置自动生成带有异常处理的代码
 // 将格式化的代码写入配置中指定的输出路径
 func GenerateClasses(cfg *ClassGenConfig, objects ...any) {
-	must.Nice(cfg.ClassGenOptions.SourceRootPath)
+	options := cfg.ClassGenOptions
+	must.Nice(options.SourceRootPath)
 	must.Nice(cfg.PackageName)
 	must.Nice(cfg.OutputPath)
-	utils.MustRoot(cfg.ClassGenOptions.SourceRootPath)
+	utils.MustRoot(options.SourceRootPath)
 
-	// The scan has to leave out the artifact about to get overwritten, and the path to it lives on the enclosing config while the scan runs off ClassGenOptions
-	// State it here so the scan down in GenerateClassWithErrorHandlingMode reaches it. See utils.IsOutputFile
-	// 扫描要绕开即将被覆写的那个产物，而它的路径在外层配置上、扫描却是照 ClassGenOptions 走的
-	// 在这里写上，好让 GenerateClassWithErrorHandlingMode 里那趟扫描够得着。详见 utils.IsOutputFile
-	cfg.ClassGenOptions.outputPath = cfg.OutputPath
-
-	// One scan up front gathers the imports of each source file: signatures get
-	// transcribed as text, so the types inside need a stated origin. This repeats
-	// the scan inside GenerateClassWithErrorHandlingMode, and buys leaving that
-	// exported signature untouched, since downstream code calls it and a changed
-	// signature breaks such code. Codegen runs at development time, so one extra
-	// pass across the source tree costs nothing worth counting
-	// 先扫一遍把各源文件的导入收齐：方法签名是当文本抄走的，抄来的类型得留着出处。
-	// 这一趟与 GenerateClassWithErrorHandlingMode 内部那趟重复，换来的是不动它的导出签名——
-	// 下游直接调用它，改签名会把下游搞挂。生成器只在开发期跑，多读一遍目录不值一提
-	sourceMethodsTuples := make(utils.SourceMethodsTuples, 0)
+	objectTypes := make([]reflect.Type, 0, len(objects))
 	for _, object := range objects {
-		typeName := reflect.TypeOf(object).Name()
-		tuples := utils.CollectReceiverMethods(cfg.ClassGenOptions.SourceRootPath, typeName, cfg.OutputPath)
-		if len(tuples) == 0 {
-			// A wrapping class with no methods in it is almost sure a mistake, so
-			// speak up instead of writing such a class in silence
-			// 一个方法都没有的包装类几乎肯定是哪里搞错了，出声说明，而不是默默写出这么个类
-			zaplog.LOG.Warn("No methods with this recv type in the source root",
-				zap.String("type", typeName),
-				zap.String("root", cfg.ClassGenOptions.SourceRootPath))
-		}
-		sourceMethodsTuples = append(sourceMethodsTuples, tuples...)
+		objectType := syntaxgo_reflect.GetTypeV3(object)
+		utils.MustPlainTypeName(objectType)
+		objectTypes = append(objectTypes, objectType)
 	}
-	sourceImports := sourceMethodsTuples.MergeSourceImports()
+	mustDistinctClassNames(options, objectTypes)
 
-	ptx := utils.NewPTX()
+	// Signatures get transcribed as text, so the types inside need a stated origin: collect the imports of each source file along with the methods
+	// 方法签名是当文本抄走的，抄来的类型得留着出处：取方法的同时把各源文件的导入收齐
+	var allTuples utils.SourceMethodsTuples
+	var classCodes []string
+	for _, objectType := range objectTypes {
+		tuples := utils.CollectReceiverMethods(options.SourceRootPath, objectType.Name(), cfg.OutputPath)
+		allTuples = append(allTuples, tuples...)
+		for _, errorHandlingMode := range options.GetErrorHandlingModes() {
+			classCodes = append(classCodes, generateClassCode(options, objectType, tuples, errorHandlingMode))
+		}
+	}
+	sourceImports := allTuples.MergeSourceImports()
+
+	ptx := printgo.NewPTX()
 	ptx.Println("// Code generated using sure/sure_cls_gen. DO NOT EDIT.")
 	ptx.Println("// This file was auto generated via github.com/yylego/sure")
 	// The generated file and the test that makes it share one package, and that
@@ -97,7 +89,7 @@ func GenerateClasses(cfg *ClassGenConfig, objects ...any) {
 	// with WithNoBuildDirective. See sure.DirectiveSkipGenerate
 	// 生成文件与生成它的测试同住一个包，这个格局会卡住；构建约束就是那把钥匙。
 	// 默认带上，可用 WithNoBuildDirective 去掉。详见 sure.DirectiveSkipGenerate
-	goBuildDirective := utils.PickGoBuildDirective(cfg.ClassGenOptions.GoBuildDirective, cfg.ClassGenOptions.directiveChosen, sure.DirectiveSkipGenerate)
+	goBuildDirective := utils.PickGoBuildDirective(options.GoBuildDirective, options.directiveChosen, sure.DirectiveSkipGenerate)
 	if goBuildLine := utils.FormatGoBuildDirective(goBuildDirective); goBuildLine != "" {
 		ptx.Println()
 		ptx.Println(goBuildLine)
@@ -115,23 +107,20 @@ func GenerateClasses(cfg *ClassGenConfig, objects ...any) {
 	if importBlock := sourceImports.FormatImportBlock(); importBlock != "" {
 		ptx.Println(importBlock)
 	}
-
-	for _, object := range objects {
-		ptx.Println(GenerateClassCodeWithErrorHandling(cfg.ClassGenOptions, object))
-	}
+	ptx.Println(strings.Join(classCodes, "\n"))
 
 	// Read what callers registered into a fresh set instead of writing into it, since the lines beneath add paths
 	// A config handed to more than one run would otherwise keep on collecting those, which widens the set MustKnownImports treats as stated in silence — the guard against a guessed import goes slack
 	// GetPkgPaths flattens registered types and objects into paths beforehand
 	// 把调用方的登记读进一份新的集合，而不是往它里面写，因为下面几行会往里加路径
-	// 同一份配置跑第二趟就会一直累积，等于把 MustKnownImports 认定的"已写明"名单悄悄放宽——那道拦截"猜出来的导入"的守卫就松了
+	// 同一份配置跑第二趟就会一直累积，等于把 MustKnownImports 认定的"已写明"名单悄悄放宽——那道拦截"猜出来的导入声明"的守卫随之失效
 	// GetPkgPaths 已把登记的类型与对象摊平成路径
 	importOptions := syntaxgo_ast.NewPackageImportOptions()
 	if cfg.ImportOptions != nil {
 		importOptions.AddPkgPaths(cfg.ImportOptions.GetPkgPaths())
 	}
-	if cfg.ClassGenOptions.ErrorHandlerFuncName != "" {
-		zaplog.LOG.Debug("Using custom exception handling function", zap.String("func", cfg.ClassGenOptions.ErrorHandlerFuncName))
+	if options.HandlerFuncReference != "" {
+		zaplog.LOG.Debug("Using a custom exception handling reference", zap.String("reference", options.HandlerFuncReference))
 	} else {
 		// Use default Must and Soft functions, add package reference to help code formatting
 		// 使用默认的 Must 和 Soft 函数，补充包引用以帮助代码格式化
@@ -140,7 +129,7 @@ func GenerateClasses(cfg *ClassGenConfig, objects ...any) {
 
 	// Inject import statements into code
 	// 将导入语句注入到代码中
-	source := importOptions.InjectImports(ptx.Bytes())
+	source := done.VAE(importOptions.InjectImports(ptx.Bytes())).Nice()
 
 	// Measure code formatting time
 	// 测量代码格式化时间
@@ -154,7 +143,7 @@ func GenerateClasses(cfg *ClassGenConfig, objects ...any) {
 
 	// An import in the output with no source file and no registration behind it
 	// has to be guesswork, so stop at this point and write nothing
-	// 成品里若冒出既非源文件、也非调用方登记的导入，那只能是猜出来的，就此打住不写盘
+	// 成品里若冒出既非源文件、也非调用方登记的导入声明，那只能是猜出来的，就此打住不写盘
 	utils.MustKnownImports(newSource, slices.Concat(sourceImports.Paths(), importOptions.GetPkgPaths()))
 
 	// Write formatted code to output path
@@ -165,55 +154,44 @@ func GenerateClasses(cfg *ClassGenConfig, objects ...any) {
 	zaplog.LOG.Info("Classes generation complete", zap.String("output", cfg.OutputPath), zap.Int("objects", len(objects)))
 }
 
-// GenerateClassCodeWithErrorHandling generates class code with multiple exception handling modes
-// Creates wrapping code foreach configured exception handling mode
-// Returns combined generated code as a string
+// mustDistinctClassNames stops the run when two generated classes take one name, and when one takes the name of a wrapped type
+// WithNewClassName states one exact name, so it suits one object with one mode, while the default comes with two modes
+// The code would format and get written, and the package would then stop compiling, so name the clash at this point
 //
-// GenerateClassCodeWithErrorHandling 使用多个异常处理模式生成类代码
-// 为每个配置的异常处理模式创建包装代码
-// 返回组合的生成代码作为字符串
-func GenerateClassCodeWithErrorHandling(cfg *ClassGenOptions, object any) string {
-	ptx := utils.NewPTX()
-	for _, errorHandlingMode := range cfg.GetErrorHandlingModes() {
-		ptx.Println(GenerateClassWithErrorHandlingMode(cfg, object, errorHandlingMode))
+// mustDistinctClassNames 当两个生成的类同名、或与被包装的类型同名时把流程停住
+// WithNewClassName 直接指定一个类名，只适合一个对象配一种模式，而默认就有两种模式
+// 不拦的话代码照样格式化、照样落盘，然后整个包编译不过，所以就此点名报出来
+func mustDistinctClassNames(options *ClassGenOptions, objectTypes []reflect.Type) {
+	takenNames := make(map[string]bool)
+	for _, objectType := range objectTypes {
+		takenNames[objectType.Name()] = true
 	}
-	return ptx.String()
+	for _, objectType := range objectTypes {
+		for _, errorHandlingMode := range options.GetErrorHandlingModes() {
+			className := options.GenerateNewClassName(objectType, errorHandlingMode)
+			if takenNames[className] {
+				panic(erero.Errorf("cannot generate class %q from type %s in mode %s: the name is taken; WithNewClassName suits one object with one mode", className, objectType.Name(), errorHandlingMode))
+			}
+			takenNames[className] = true
+		}
+	}
 }
 
-// GenerateClassWithErrorHandlingMode generates a wrapping class with specific exception handling mode
-// Scans source code to extract methods and creates assertion-wrapped versions
-// Returns generated code as a string with correct formatting
+// generateClassCode generates one wrapping class: the struct, its entrance on the source type, and the wrapped methods
+// Returns the code ahead of gofmt
 //
-// GenerateClassWithErrorHandlingMode 使用特定异常处理模式生成包装类
-// 扫描源代码提取方法并创建带断言包装的版本
-// 返回格式正确的生成代码字符串
-func GenerateClassWithErrorHandlingMode(cfg *ClassGenOptions, object any, errorHandlingMode sure.ErrorHandlingMode) string {
-	objectType := reflect.TypeOf(object)
-	zaplog.LOG.Debug("Analyzing object type information",
-		zap.String("name", must.Nice(objectType.Name())),
-		zap.String("type", must.Nice(objectType.String())),
-		zap.String("package", must.Nice(objectType.PkgPath())))
-
-	utils.MustRoot(cfg.SourceRootPath)
-
-	if len(cfg.ErrorHandlingModes) == 0 {
-		// When not specified, just use default Must and Soft modes
-		// 当未指定时，仅使用默认的 Must 和 Soft 模式
-		must.True(errorHandlingMode == sure.MUST || errorHandlingMode == sure.SOFT)
-	}
-
-	sourceMethodsTuples := utils.CollectReceiverMethods(cfg.SourceRootPath, objectType.Name(), cfg.outputPath)
-
+// generateClassCode 生成一个包装类：结构体、源类型上的入口方法，以及包装后的各个方法
+// 返回的是还没经过 gofmt 的代码
+func generateClassCode(options *ClassGenOptions, objectType reflect.Type, sourceMethodsTuples utils.SourceMethodsTuples, errorHandlingMode sure.ErrorHandlingMode) string {
 	// 接收者变量名：优先用配置值，否则用源方法探测到的名字，再退到 "T"。
-	// 用局部变量而非回写 cfg.ReceiverVariableName，避免对入参的意外副作用
-	// （多对象共用一个 cfg 时，首个对象探测到的名字会被后续对象复用）。
-	receiverVariableName := zerotern.VF(cfg.ReceiverVariableName, func() string {
+	receiverVariableName := zerotern.VF(options.ReceiverVariableName, func() string {
 		return zerotern.VV(sourceMethodsTuples.GetReceiverVariableName(), "T")
 	})
+	handlerReference := zerotern.VF(options.HandlerFuncReference, sure.GetPkgName)
 
-	newClassName := cfg.GenerateNewClassName(reflect.TypeOf(object), errorHandlingMode)
+	newClassName := options.GenerateNewClassName(objectType, errorHandlingMode)
 
-	ptx := utils.NewPTX()
+	ptx := printgo.NewPTX()
 	ptx.Println(`type ` + newClassName + ` struct{` + receiverVariableName + ` *` + objectType.Name() + `}`)
 	ptx.Println(`
 		func(` + receiverVariableName + ` *` + objectType.Name() + `) ` + string(errorHandlingMode) + `() * ` + newClassName + `{
@@ -222,9 +200,8 @@ func GenerateClassWithErrorHandlingMode(cfg *ClassGenOptions, object any, errorH
 
 	for _, sourceMethodsTuple := range sourceMethodsTuples {
 		sourceCode := sourceMethodsTuple.SourceCode
-		methodList := sourceMethodsTuple.MethodList
-		for _, methodFunc := range methodList {
-			methodName := syntaxgo_astnode.GetText(sourceCode, methodFunc.Name)
+		for _, methodFunc := range sourceMethodsTuple.MethodList {
+			methodName := methodFunc.Name.Name
 			// Leave out the mode entrances a past run wrote (Must/Soft/Omit), so a wrapping does not get wrapped
 			// Naming each mode sure states, and not the modes this run happens to want, counts when the two sets diverge
 			// A run narrowed down to Must alone would otherwise treat a stale Omit as source and invoke a class it stopped generating
@@ -232,7 +209,7 @@ func GenerateClassWithErrorHandlingMode(cfg *ClassGenOptions, object any, errorH
 			// 把上一轮写下的模式入口（Must/Soft/Omit）排除掉，免得给包装再包一层
 			// 这里点名的是 sure 声明的全部模式、而非本轮恰好要生成的那几个——两者不一致时才见分晓
 			// 缩到只剩 Must 的那一轮，会把残留的 Omit 当成源方法，写出一句调用早已不再生成的类
-			// 本轮自己的产物在扫描阶段就已被绕开（utils.IsOutputFile），因此这道守卫挡的是"共用同一源目录的邻居生成器留下的产物"
+			// 当前生成任务的产物已在扫描阶段排除（utils.IsOutputFile），因此这道守卫针对的是共用同一源目录的其他生成器留下的产物
 			if slices.Contains(sure.ErrorHandlingModes(), sure.ErrorHandlingMode(methodName)) {
 				continue
 			}
@@ -240,41 +217,27 @@ func GenerateClassWithErrorHandlingMode(cfg *ClassGenOptions, object any, errorH
 			// Such a mode sits outside the set above, and its entrance belongs out of the wrapping just the same
 			// ErrorHandlingMode 就是个字符串类型，调用方可以自定义模式
 			// 那种模式不在上面那个集合里，但它的入口方法同样不该被包装
-			if slices.Contains(cfg.ErrorHandlingModes, sure.ErrorHandlingMode(methodName)) {
+			if slices.Contains(options.ErrorHandlingModes, sure.ErrorHandlingMode(methodName)) {
 				continue
 			}
 
-			var params = make(syntaxgo_astnorm.NameTypeElements, 0)
-			if methodFunc.Type != nil && methodFunc.Type.Params != nil {
-				params = syntaxgo_astnorm.GetSimpleArgElements(methodFunc.Type.Params.List, sourceCode)
-				utils.NameBlankParams(params)
-			}
+			// The method text refers to the exception handling package, so no input and no result can hide that name
+			// 方法体要引用错误处理包，所以参数和返回值都不能遮住这个名字
+			takenNames := map[string]bool{utils.RootName(handlerReference): true}
+
+			params := syntaxgo_astnorm.GetSimpleArgElements(methodFunc.Type.Params.List, sourceCode)
+			utils.SettleParamNames(params, takenNames)
+
 			var results = make(syntaxgo_astnorm.NameTypeElements, 0)
-			if methodFunc.Type != nil && methodFunc.Type.Results != nil {
+			if methodFunc.Type.Results != nil {
 				results = syntaxgo_astnorm.GetSimpleResElements(methodFunc.Type.Results.List, sourceCode)
 			}
 
-			// 合成的返回值名避让形参名：源方法 func (a *A) Get(res string) (int, error) 的匿名返回
+			// 返回值名避让已占用的名字：源方法 func (a *A) Get(res string) (int, error) 的匿名返回
 			// 会被 GetSimpleResElements 命名为 res，与形参 res 撞车——具名返回处重复声明、方法体 := 左侧也撞。
-			// 仅重命名撞车项，与 sure_pkg_gen 的同类保护(utils.UniqueName)保持一致。
-			takenNames := make(map[string]bool, len(params))
-			for _, param := range params {
-				takenNames[param.Name] = true
-			}
 			for _, result := range results {
-				// A blank name "_" cannot be read back, so it gets a name as an anonymous result does
-				// 空白名 "_" 读不回来，所以像匿名返回值那样给它起个名字
-				if result.Name == "_" {
-					result.Name = tern.BVV(syntaxgo_astnode.GetText(sourceCode, result.Type) == "error", "err", "res")
-				}
-				if takenNames[result.Name] {
-					result.Name = utils.UniqueName(result.Name, takenNames)
-				}
+				result.Name = utils.UniqueName(result.Name, takenNames)
 				takenNames[result.Name] = true
-			}
-
-			for _, elem := range results {
-				zaplog.LOG.Debug("Processing method return element", zap.String("name", elem.Name), zap.String("kind", elem.Kind))
 			}
 
 			var rightResultElements = make(syntaxgo_astnorm.NameTypeElements, 0)
@@ -288,18 +251,14 @@ func GenerateClassWithErrorHandlingMode(cfg *ClassGenOptions, object any, errorH
 			}
 
 			var errorHandlingStatements []string
-			handlerPkg := zerotern.VF(cfg.ErrorHandlerFuncName, sure.GetPkgName)
 			for _, errName := range errorResultElements.GenerateFunctionParams() {
-				errorHandlingStatements = append(errorHandlingStatements, handlerPkg+"."+string(errorHandlingMode)+"("+errName+")")
+				errorHandlingStatements = append(errorHandlingStatements, utils.FormatModeStatement(handlerReference, errorHandlingMode, errName))
 			}
 
-			// 包装方法的接收者名：避开字段名（否则生成 a.a）和本方法的参数名
-			// （否则会遮蔽/撞车，如名为 T 的泛型风格参数）。基名 "T"，冲突则加序号。
-			reservedNames := map[string]bool{receiverVariableName: true}
-			for _, param := range params {
-				reservedNames[param.Name] = true
-			}
-			recvName := utils.UniqueName("T", reservedNames)
+			// 包装方法的接收者名：避开字段名（否则生成 a.a）、参数名和返回值名（否则重复声明）。
+			// 基名 "T"，冲突则加序号。
+			takenNames[receiverVariableName] = true
+			recvName := utils.UniqueName("T", takenNames)
 
 			ptx.Println(`func (` + recvName + ` *` + newClassName + `) ` + methodName + `(` +
 				params.FormatNamesWithKinds().MergeParts() +
@@ -329,7 +288,5 @@ func GenerateClassWithErrorHandlingMode(cfg *ClassGenOptions, object any, errorH
 			ptx.Println("}")
 		}
 	}
-	res := ptx.String()
-	zaplog.LOG.Debug("Class code generation completed", zap.Int("bytes", len(res)))
-	return res
+	return ptx.String()
 }

@@ -26,9 +26,12 @@ func TestGenerateGivesABareOptionsTheBuildConstraint(t *testing.T) {
 
 	outputPath := filepath.Join(sourceRoot, "sure.gen.go")
 	GenerateClasses(&ClassGenConfig{
-		ClassGenOptions: &ClassGenOptions{SourceRootPath: sourceRoot, ErrorHandlingModes: []sure.ErrorHandlingMode{sure.MUST}},
-		PackageName:     "tempsource",
-		OutputPath:      outputPath,
+		ClassGenOptions: &ClassGenOptions{
+			SourceRootPath:     sourceRoot,
+			ErrorHandlingModes: []sure.ErrorHandlingMode{sure.MUST},
+		},
+		PackageName: "tempsource",
+		OutputPath:  outputPath,
 	}, Widget{})
 
 	generatedCode := string(rese.V1(os.ReadFile(outputPath)))

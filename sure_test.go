@@ -9,15 +9,6 @@ import (
 	"github.com/yylego/sure"
 )
 
-// TestMain is the test suite main function
-// Runs the test suite in this package
-//
-// TestMain 是测试套件的主函数
-// 运行这个包中的测试套件
-func TestMain(m *testing.M) {
-	m.Run()
-}
-
 // TestMust tests how the Must function acts
 // Verifies that Must panics when error is non-nil
 // Uses JSON marshaling as test scenario
@@ -30,7 +21,9 @@ func TestMust(t *testing.T) {
 		Name string `json:"name"`
 	}
 
-	example := &Example{Name: "lele"}
+	example := &Example{
+		Name: "lele",
+	}
 
 	data, err := json.Marshal(example)
 
@@ -43,6 +36,21 @@ func TestMust(t *testing.T) {
 	require.Panics(t, func() {
 		sure.Must(errors.New("wrong"))
 	})
+}
+
+// TestMustPanicCause checks Must panics with the error itself, so errors.Is finds it once recovered
+// TestMustPanicCause 检查 Must 用这个错误本身 panic，调用 recover() 后 errors.Is 照样能认出它
+func TestMustPanicCause(t *testing.T) {
+	var value map[string]string
+	cause := json.Unmarshal([]byte("{"), &value)
+	require.Error(t, cause)
+
+	defer func() {
+		recovered, ok := recover().(error)
+		require.True(t, ok)
+		require.ErrorIs(t, recovered, cause)
+	}()
+	sure.Must(cause)
 }
 
 // TestSoft tests how the Soft function acts

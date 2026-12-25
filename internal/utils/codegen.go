@@ -1,26 +1,46 @@
 // Shared code-generation helpers used across the sure generators.
-// Holds recv-method collection and name-uniquification so the codegens
-// share one implementation instead of each carrying a separate twin.
-// Source-package type qualification now lives in syntaxgo_astnorm.ResolveQualifiedType.
+// Holds the source scan, the naming of inputs, and the build constraint, so the codegens share one implementation.
 //
 // sure 各生成器共用的代码生成助手。
-// 收纳"接收者方法收集"与"名字唯一化"，让各生成器共用一份实现，而不是各写一份近乎一样的副本。
-// 源包类型限定已上移到 syntaxgo_astnorm.ResolveQualifiedType，此处不再持有副本。
+// 收纳源码扫描、参数取名与构建约束，让各生成器共用一份实现。
 package utils
 
 import (
+	"go/ast"
+	"go/build"
 	"go/build/constraint"
+	"go/types"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/yylego/done"
 	"github.com/yylego/erero"
+	"github.com/yylego/rese"
+	"github.com/yylego/sure"
 	"github.com/yylego/syntaxgo/syntaxgo_ast"
 	"github.com/yylego/syntaxgo/syntaxgo_astnorm"
 	"github.com/yylego/syntaxgo/syntaxgo_search"
+	"github.com/yylego/zaplog"
+	"go.uber.org/zap"
 )
+
+// FormatModeStatement writes the statement a generated wrapping uses to handle an exception
+// With the sure package as pkgRef it writes sure.Skip(1).Must(err), skipping the wrapping frame,
+// so the log points at the code that invokes the wrapping. A custom package is invoked as it is, pkgRef.Must(err),
+// and its log points at the wrapping unless the package skips that frame itself
+//
+// FormatModeStatement 写出生成的包装函数处理错误用的那条语句
+// 处理包是 sure 时写成 sure.Skip(1).Must(err)，跳过包装函数这一帧，日志就指向调用包装函数的代码；
+// 自定义处理包原样调用 pkgRef.Must(err)，除非它自己跳过包装函数这一帧，否则日志指向包装函数
+func FormatModeStatement(pkgRef string, mode sure.ErrorHandlingMode, errName string) string {
+	if pkgRef == sure.GetPkgName() {
+		pkgRef += ".Skip(1)"
+	}
+	return pkgRef + "." + string(mode) + "(" + errName + ")"
+}
 
 // UniqueName returns base when it is free, otherwise base with the smallest
 // numeric suffix that is not yet taken. Shared across the codegens to keep
@@ -41,22 +61,98 @@ func UniqueName(base string, used map[string]bool) string {
 	}
 }
 
-// NameBlankParams gives each "_" input a name of its own, since the wrapping passes each input on and "_" cannot get read back
-// The name takes the position, as "arg0" / "arg1" do with unnamed inputs, and skips past names held by the remaining inputs
+// RootName returns the leading segment of a reference: "demo" from "demo.NODE", "demo" from "demo"
+// That segment is the name the generated code has to reach, so no input and no result can take the same name
 //
-// NameBlankParams 给每个叫 "_" 的参数起个名字，因为包装要把每个参数原样传下去，而 "_" 读不回来
-// 名字按位置取，与未命名参数的 "arg0" / "arg1" 一致，并避开其他参数已占用的名字
-func NameBlankParams(params syntaxgo_astnorm.NameTypeElements) {
-	takenNames := make(map[string]bool, len(params))
-	for _, param := range params {
-		takenNames[param.Name] = true
+// RootName 返回引用的头一段："demo.NODE" 得到 "demo"，"demo" 得到 "demo"
+// 生成的代码要靠这个标识符找到目标，所以参数和返回值都不能与它同名
+func RootName(reference string) string {
+	rootName, _, _ := strings.Cut(reference, ".")
+	return rootName
+}
+
+// SettleNames picks the names of a wrapping's inputs, in sequence, and adds each one to takenNames
+// takenNames comes in holding the names the wrapping text refers to, such as the source package and the exception handling package
+//
+// An input named the same as one of those hides it: in `func Load(config string) { config.Load(config) }` the package is out of reach
+// Such an input gains a numeric suffix. A blank name, "_" included, takes the position instead, as "arg0" / "arg1", since the wrapping passes each input on and "_" cannot get read back
+//
+// SettleNames 依次定下包装函数各参数的名字，并把它们加进 takenNames
+// 传入的 takenNames 装着包装代码自己要引用的名字，比如源包和错误处理包
+//
+// 参数与这些名字相同就会把它们遮住：`func Load(config string) { config.Load(config) }` 里已经够不着那个包
+// 这样的参数加数字后缀。没有名字或叫 "_" 的参数按位置取名 "arg0" / "arg1"，因为包装要把每个参数传下去，而 "_" 读不回来
+func SettleNames(names []string, takenNames map[string]bool) []string {
+	usedNames := make(map[string]bool, len(names)+len(takenNames))
+	for name := range takenNames {
+		usedNames[name] = true
 	}
-	for idx, param := range params {
-		if param.Name == "_" {
-			param.Name = UniqueName("arg"+strconv.Itoa(idx), takenNames)
-			takenNames[param.Name] = true
+	for _, name := range names {
+		usedNames[name] = true
+	}
+	settledNames := make([]string, 0, len(names))
+	for idx, name := range names {
+		if name == "" || name == "_" {
+			name = UniqueName("arg"+strconv.Itoa(idx), usedNames)
+		} else if takenNames[name] {
+			name = UniqueName(name, usedNames)
+		}
+		usedNames[name] = true
+		settledNames = append(settledNames, name)
+	}
+	for _, name := range settledNames {
+		takenNames[name] = true
+	}
+	return settledNames
+}
+
+// SettleParamNames runs SettleNames on extracted params and writes the names back
+// SettleParamNames 对提取出的参数执行 SettleNames，并把名字写回去
+func SettleParamNames(params syntaxgo_astnorm.NameTypeElements, takenNames map[string]bool) {
+	names := make([]string, 0, len(params))
+	for _, param := range params {
+		names = append(names, param.Name)
+	}
+	for idx, name := range SettleNames(names, takenNames) {
+		params[idx].Name = name
+	}
+}
+
+// CollectUnexportedNames returns the unexported names of the source package that a signature mentions
+// Code in a distinct package can invoke such a function, yet has no means to write its signature, so no wrapping can exist there
+//
+// CollectUnexportedNames 返回签名里提到的、源包未导出的名字
+// 别的包能调用这样的函数，却写不出它的签名，所以那边没法有对应的包装
+func CollectUnexportedNames(funcType *ast.FuncType) []string {
+	typeParamNames := make(map[string]bool)
+	if funcType.TypeParams != nil {
+		for _, field := range funcType.TypeParams.List {
+			for _, ident := range field.Names {
+				typeParamNames[ident.Name] = true
+			}
 		}
 	}
+	var names []string
+	var inspect func(node ast.Node) bool
+	inspect = func(node ast.Node) bool {
+		switch item := node.(type) {
+		case *ast.SelectorExpr: // An outside type states its package // 外部类型自带包名
+			return false
+		case *ast.Field: // Look at the type and skip the names // 只看类型，不看字段名和参数名
+			ast.Inspect(item.Type, inspect)
+			return false
+		case *ast.Ident:
+			if item.IsExported() || typeParamNames[item.Name] || types.Universe.Lookup(item.Name) != nil {
+				return false
+			}
+			if !slices.Contains(names, item.Name) {
+				names = append(names, item.Name)
+			}
+		}
+		return true
+	}
+	ast.Inspect(funcType, inspect)
+	return names
 }
 
 // PickGoBuildDirective settles which build constraint a run writes, using fallbackDirective when the config said nothing on the topic
@@ -71,9 +167,9 @@ func NameBlankParams(params syntaxgo_astnorm.NameTypeElements) {
 // directiveChosen 表示配置是否明确表过态——光看 goBuildDirective 是空串，是分不出来的
 //
 // 空串这一个值，调用方可能怀着两种截然不同的意图，把它们分开正是本函数的全部意义
-// 直接写结构体字面量的配置，该字段是空的，因为根本没人想过这件事；这种情况下不写约束，等于稀里糊涂把退路抽掉了
+// 直接写结构体字面量的配置，该字段是空的，因为根本没人想过这件事；这种情况下不写约束，等于稀里糊涂抽掉退路
 // 而调用过 WithNoBuildDirective 的配置，那个空是特意留的，这个答复必须算数
-// 把"空且没表态"读成"用兜底值"、把"特意清空"读成"就是不写"，两边都照顾到了；各生成器也就不必管配置是用哪种写法造出来的，默认行为一致
+// 把"空且没表态"读成"用兜底值"、把"特意清空"读成"就是不写"，两边都能照顾到；各生成器也就不必管配置是用哪种写法造出来的，默认行为一致
 func PickGoBuildDirective(goBuildDirective string, directiveChosen bool, fallbackDirective string) string {
 	if goBuildDirective == "" && !directiveChosen {
 		return fallbackDirective
@@ -121,42 +217,60 @@ func FormatGoBuildDirective(goBuildDirective string) string {
 	return goBuildLine
 }
 
-// CollectReceiverMethods scans each .go file beneath root and gathers the methods
-// whose receiving type is typeName, pairing each file's source with its matched
-// method declarations and with that file's imports. The class codegen and the stub
-// codegen share it, since each once carried a scan loop much the same as this.
+// ListSourceFiles returns the paths of the .go files beneath root that a codegen reads, in name sequence
+// Leaves out test files, the artifact about to get written (outputPath, blank when there is none), and files the present build leaves out
 //
-// outputPath names the artifact this run is about to write, and the scan leaves that one file alone
-// Pass a blank string where no artifact gets written, and see IsOutputFile on what goes wrong once the artifact reaches the scan
+// The build check follows go build: open_linux.go and open_windows.go state the same function, and reading both gives two wrappings with one name
+// Each platform has its own twin with the same signature, so the wrapping made from the present one suits each platform
 //
-// CollectReceiverMethods 扫描 root 下的每个 .go 文件，收集接收者类型为 typeName 的方法，
-// 把每个文件的源码、其命中的方法声明、以及该文件的导入配对在一起。由类生成器与桩生成器共用——
-// 二者此前各自持有一份近乎一样的扫描循环。
+// ListSourceFiles 按文件名顺序返回 root 下生成器要读的 .go 文件路径
+// 不含测试文件、即将写入的产物（outputPath，没有就传空串），以及当前构建不包含的文件
 //
-// outputPath 是本次将要写入的那个产物文件，扫描会绕开它；不写产物时传空串即可
-// 产物被扫进来会出什么事，详见 IsOutputFile
-func CollectReceiverMethods(root string, typeName string, outputPath string) SourceMethodsTuples {
-	tuples := make(SourceMethodsTuples, 0)
-	for _, fileInfo := range done.VAE(os.ReadDir(root)).Done() {
-		if fileInfo.IsDir() {
+// 是否属于当前构建，判法与 go build 一致：open_linux.go 和 open_windows.go 写着同一个函数，两个都读就会生成两个同名包装
+// 各平台都有签名相同的那一份，所以照当前平台这份生成的包装处处能用
+func ListSourceFiles(root string, outputPath string) []string {
+	var paths []string
+	for _, item := range done.VAE(os.ReadDir(root)).Done() {
+		name := item.Name()
+		// A DIR name can end in .go too, and reading it as a file stops the run
+		// 目录名也可能以 .go 结尾，把它当文件读会让流程崩掉
+		if item.IsDir() || filepath.Ext(name) != ".go" || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		if filepath.Ext(fileInfo.Name()) != ".go" {
-			continue
-		}
-		path := filepath.Join(root, fileInfo.Name())
-		// Ask before the read: a broken artifact would take down the run that exists to replace it, since the parse beneath asserts. See IsOutputFile
-		// 在读之前就问：破损产物会把"本该来替换它"的这一趟直接搞挂——下面那步解析是带断言的。详见 IsOutputFile
+		path := filepath.Join(root, name)
+		// Ask before the read: a broken artifact would take down the run that exists to replace it. See IsOutputFile
+		// 在读之前就问：破损产物会把"原本要来替换它"的这一趟直接搞挂。详见 IsOutputFile
 		if IsOutputFile(path, outputPath) {
 			continue
 		}
+		if !rese.V1(build.Default.MatchFile(root, name)) {
+			zaplog.LOG.Info("Skipping a source file outside the present build", zap.String("path", path))
+			continue
+		}
+		paths = append(paths, path)
+	}
+	return paths
+}
+
+// CollectReceiverMethods scans the source files beneath root and gathers the exported methods
+// whose receiving type is typeName, pairing each file's source with its matched
+// method declarations and with that file's imports.
+//
+// CollectReceiverMethods 扫描 root 下的源文件，收集接收者类型为 typeName 的导出方法，
+// 把每个文件的源码、其命中的方法声明、以及该文件的导入配对在一起。
+func CollectReceiverMethods(root string, typeName string, outputPath string) SourceMethodsTuples {
+	tuples := make(SourceMethodsTuples, 0)
+	for _, path := range ListSourceFiles(root, outputPath) {
 		sourceCode := done.VAE(os.ReadFile(path)).Done()
 
 		astBundle := done.VCE(syntaxgo_ast.NewAstBundleV1(sourceCode)).Nice()
 		astFile, _ := astBundle.GetBundle()
 
 		methodList := syntaxgo_search.ExtractFunctionsByReceiverName(
-			syntaxgo_search.ExtractFunctions(astFile), typeName, true)
+			syntaxgo_search.ExtractFunctions(astFile),
+			typeName,
+			true,
+		)
 		if len(methodList) == 0 {
 			continue
 		}
@@ -172,6 +286,11 @@ func CollectReceiverMethods(root string, typeName string, outputPath string) Sou
 			// 否则下游只能靠猜。详见 source_imports.go 的包内说明
 			SourceImports: CollectFileImports(astFile),
 		})
+	}
+	if len(tuples) == 0 {
+		// A wrapping with no methods in it is almost sure a mistake, so speak up instead of writing it in silence
+		// 一个方法都没有的包装几乎肯定是哪里出错，出声说明，而不是默默写出来
+		zaplog.LOG.Warn("No exported methods with this recv type in the source root", zap.String("type", typeName), zap.String("root", root))
 	}
 	return tuples
 }
